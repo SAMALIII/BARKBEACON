@@ -24,6 +24,10 @@
 	<string>????</string>
 	<key>CFBundleVersion</key>
 	<string>$(FLUTTER_BUILD_NUMBER)</string>
+	<key>NSBluetoothAlwaysUsageDescription</key>
+	<string>BarkBeacon uses Bluetooth to detect your registered pet tag nearby.</string>
+	<key>NSBluetoothPeripheralUsageDescription</key>
+	<string>BarkBeacon uses Bluetooth to detect your registered pet tag nearby.</string>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
 	<key>UIApplicationSceneManifest</key>
