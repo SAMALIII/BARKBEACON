@@ -18,3 +18,8 @@ TECHNOLOGIES USED
 - Bluetooth Low Energy (BLE)
 - GPS / Location Services
 - Smartphone Sensors
+
+
+## Milestone 3 – Member 4 Bluetooth
+
+See `docs/MILESTONE_3_BLUETOOTH_MEMBER4.md` for the BLE implementation, hardware naming requirement, setup, and physical-device test plan.

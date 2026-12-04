@@ -40,6 +40,11 @@ dependencies:
   flutter_map: ^8.3.2
   latlong2: ^0.10.1
 
+  # --- Member 4: Bluetooth & Proximity Detection ---
+  flutter_blue_plus: ^1.35.5   # BLE scanning (RSSI, advertisement data)
+  flutter_compass: ^0.8.1      # live compass heading for the rotating radar
+  permission_handler: ^12.0.0  # Bluetooth / location runtime permissions
+
 dev_dependencies:
   flutter_test:
     sdk: flutter
