@@ -1,4 +1,3 @@
-
 import 'package:flutter/material.dart';
 
 import '../app_colors.dart';
@@ -29,43 +28,106 @@ class HomeScreen extends StatelessWidget {
                   children: [
                     const SizedBox(height: 12),
 
-                    // APP LOGO
+                    // APP LOGO BANNER
                     Container(
-                      height: 75,
-                      width: 75,
+                      width: double.infinity,
+                      height: 150,
                       decoration: BoxDecoration(
-                        color: AppColors.primaryNavy,
-                        borderRadius: BorderRadius.circular(22),
+                        borderRadius: BorderRadius.circular(24),
+                        gradient: const LinearGradient(
+                          begin: Alignment.topLeft,
+                          end: Alignment.bottomRight,
+                          colors: [
+                            AppColors.secondaryBlue,
+                            AppColors.primaryNavy,
+                          ],
+                        ),
+                        boxShadow: [
+                          BoxShadow(
+                            color: AppColors.primaryNavy.withValues(
+                              alpha: 0.25,
+                            ),
+                            blurRadius: 16,
+                            offset: const Offset(0, 6),
+                          ),
+                        ],
                       ),
-                      child: const Icon(
-                        Icons.pets,
-                        color: AppColors.white,
-                        size: 43,
+                      child: ClipRRect(
+                        borderRadius: BorderRadius.circular(24),
+                        child: Stack(
+                          alignment: Alignment.center,
+                          children: [
+                            // Faint background paw prints
+                            Positioned(
+                              right: -18,
+                              bottom: -28,
+                              child: Icon(
+                                Icons.pets,
+                                size: 140,
+                                color: AppColors.white.withValues(alpha: 0.08),
+                              ),
+                            ),
+                            Positioned(
+                              left: -14,
+                              top: -18,
+                              child: Icon(
+                                Icons.pets,
+                                size: 70,
+                                color: AppColors.white.withValues(alpha: 0.06),
+                              ),
+                            ),
+
+                            // Logo + name
+                            Column(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Container(
+                                      height: 48,
+                                      width: 48,
+                                      decoration: BoxDecoration(
+                                        color: AppColors.white.withValues(
+                                          alpha: 0.18,
+                                        ),
+                                        borderRadius: BorderRadius.circular(14),
+                                      ),
+                                      child: const Icon(
+                                        Icons.pets,
+                                        color: AppColors.white,
+                                        size: 28,
+                                      ),
+                                    ),
+                                    const SizedBox(width: 12),
+                                    const Text(
+                                      'BarkBeacon',
+                                      style: TextStyle(
+                                        fontSize: 32,
+                                        fontWeight: FontWeight.w800,
+                                        letterSpacing: 0.5,
+                                        color: AppColors.white,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                                const SizedBox(height: 8),
+                                Text(
+                                  'Find Your Furry Friend',
+                                  style: TextStyle(
+                                    fontSize: 15,
+                                    fontWeight: FontWeight.w600,
+                                    color: AppColors.white.withValues(
+                                      alpha: 0.85,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ],
+                        ),
                       ),
                     ),
-
-                    const SizedBox(height: 12),
-
-                    const Text(
-                      'BarkBeacon',
-                      style: TextStyle(
-                        fontSize: 30,
-                        fontWeight: FontWeight.bold,
-                        color: AppColors.primaryNavy,
-                      ),
-                    ),
-
-                    const SizedBox(height: 5),
-
-                    const Text(
-                      'Find Your Furry Friend',
-                      style: TextStyle(
-                        fontSize: 16,
-                        fontWeight: FontWeight.w600,
-                        color: AppColors.secondaryBlue,
-                      ),
-                    ),
-
                     const SizedBox(height: 10),
 
                     const Text(
@@ -139,8 +201,7 @@ class HomeScreen extends StatelessWidget {
                         Navigator.push(
                           context,
                           MaterialPageRoute(
-                            builder: (context) =>
-                                const ProfileScreen(),
+                            builder: (context) => const ProfileScreen(),
                           ),
                         );
                       },
@@ -155,8 +216,7 @@ class HomeScreen extends StatelessWidget {
                         Navigator.push(
                           context,
                           MaterialPageRoute(
-                            builder: (context) =>
-                                const ReportLostScreen(),
+                            builder: (context) => const ReportLostScreen(),
                           ),
                         );
                       },
@@ -171,8 +231,7 @@ class HomeScreen extends StatelessWidget {
                         Navigator.push(
                           context,
                           MaterialPageRoute(
-                            builder: (context) =>
-                                const MapScreen(),
+                            builder: (context) => const MapScreen(),
                           ),
                         );
                       },
@@ -217,9 +276,7 @@ class HomeScreen extends StatelessWidget {
                 color: AppColors.white,
                 border: Border(
                   top: BorderSide(
-                    color: AppColors.primaryNavy.withValues(
-                      alpha: 0.12,
-                    ),
+                    color: AppColors.primaryNavy.withValues(alpha: 0.12),
                   ),
                 ),
               ),
@@ -267,9 +324,7 @@ class HomeScreen extends StatelessWidget {
 
                   Navigator.push(
                     context,
-                    MaterialPageRoute(
-                      builder: (context) => screen,
-                    ),
+                    MaterialPageRoute(builder: (context) => screen),
                   );
                 },
               ),
@@ -295,14 +350,8 @@ class HomeScreen extends StatelessWidget {
         style: OutlinedButton.styleFrom(
           backgroundColor: AppColors.white,
           foregroundColor: AppColors.primaryNavy,
-          padding: const EdgeInsets.symmetric(
-            horizontal: 16,
-            vertical: 14,
-          ),
-          side: const BorderSide(
-            color: AppColors.secondaryBlue,
-            width: 1,
-          ),
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+          side: const BorderSide(color: AppColors.secondaryBlue, width: 1),
           shape: RoundedRectangleBorder(
             borderRadius: BorderRadius.circular(16),
           ),
@@ -316,11 +365,7 @@ class HomeScreen extends StatelessWidget {
                 color: AppColors.background,
                 borderRadius: BorderRadius.circular(13),
               ),
-              child: Icon(
-                icon,
-                color: AppColors.secondaryBlue,
-                size: 25,
-              ),
+              child: Icon(icon, color: AppColors.secondaryBlue, size: 25),
             ),
 
             const SizedBox(width: 14),
@@ -340,10 +385,7 @@ class HomeScreen extends StatelessWidget {
                   const SizedBox(height: 4),
                   Text(
                     subtitle,
-                    style: const TextStyle(
-                      fontSize: 11,
-                      color: Colors.black54,
-                    ),
+                    style: const TextStyle(fontSize: 11, color: Colors.black54),
                   ),
                 ],
               ),
