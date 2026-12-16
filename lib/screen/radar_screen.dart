@@ -1,42 +1,37 @@
 import 'dart:async';
-import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:geolocator/geolocator.dart';
+import 'package:url_launcher/url_launcher.dart';
 
-import '../app_colors.dart';
-import '../services/ble_models.dart';
+import '../core/angle_utils.dart';
+import '../core/proximity.dart';
+import '../core/radar_logic.dart';
+import '../models/pet.dart';
+import '../services/app_nav.dart';
+import '../services/ble_permissions.dart';
 import '../services/ble_service.dart';
 import '../services/compass_service.dart';
-import '../services/direction_finder.dart';
+import '../services/pet_service.dart';
+import '../services/tag_directory.dart';
+import '../app_colors.dart';
+import '../widgets/app_widgets.dart';
+import '../widgets/radar_painter.dart';
 
-/// Pet Radar.
+enum _RadarMode { searching, bluetooth, gps, outOfRange }
+
+/// Live pet radar.
 ///
-/// * The dial rotates with the phone like a compass (N always points north).
-/// * The pet blip's distance comes from the live Bluetooth RSSI.
-/// * The pet blip's direction comes from the "turn slowly" sweep
-///   ([DirectionFinder]); until then a GPS bearing is shown if the pet has a
-///   saved location.
-///
-/// Existing callers keep working: [petName], [latitude], [longitude] and
-/// [distance] are still optional. [tagId] is new - when it is null the radar
-/// locks on to the strongest BarkBeacon tag it hears.
+///  * Compass: the radar rotates with the phone (native rotation-vector sensor).
+///  * Bluetooth: distance from signal strength (RSSI). Direction is estimated
+///    by remembering where the signal was strongest while you turn around.
+///  * GPS: when the target has a last-seen location, its true bearing and
+///    distance are shown (useful from far away, before Bluetooth range).
 class RadarScreen extends StatefulWidget {
-  final String? petName;
-  final double? latitude;
-  final double? longitude;
-  final double? distance;
-  final String? tagId;
+  const RadarScreen({super.key, this.active = true});
 
-  const RadarScreen({
-    super.key,
-    this.petName,
-    this.latitude,
-    this.longitude,
-    this.distance,
-    this.tagId,
-  });
+  final bool active;
 
   @override
   State<RadarScreen> createState() => _RadarScreenState();
@@ -44,1016 +39,946 @@ class RadarScreen extends StatefulWidget {
 
 class _RadarScreenState extends State<RadarScreen>
     with SingleTickerProviderStateMixin {
-  final BleService _ble = BleService.instance;
-  final CompassService _compass = CompassService();
-  final DirectionFinder _finder = DirectionFinder();
+  final BleScanService _ble = BleScanService.instance;
+  final CompassService _compass = CompassService.instance;
+  final AppNav _nav = AppNav.instance;
+  final PetService _petService = PetService();
 
-  late final AnimationController _sweep;
-  Timer? _gpsTimer;
+  late final AnimationController _anim = AnimationController(
+    vsync: this,
+    duration: const Duration(seconds: 4),
+  );
 
-  String? _lockedKey;
-  DateTime _lastFedSample = DateTime.fromMillisecondsSinceEpoch(0);
-  ProximityLevel? _lastLevel;
-  double? _gpsBearing;
-  double? _gpsDistance;
+  StreamSubscription<CompassReading>? _compassSub;
+  StreamSubscription<Position>? _gpsSub;
+
+  bool _resumed = false;
+
+  // compass
+  bool _compassAvailable = true;
+  int _compassAccuracy = 3;
+  double _declination = 0;
+  double? _rawHeading; // true heading, as measured
+  double _displayHeading = 0; // smoothed, drives the drawing
+
+  // gps
+  Position? _position;
+  String? _gpsMessage;
+
+  // target
+  RadarTarget? _target; // explicit target (null = auto strongest tag)
+  String? _autoKey;
+  TagInfo? _info;
+  String? _infoTagId;
+
+  // Bluetooth direction estimation
+  final DirectionEstimator _direction = DirectionEstimator();
+  DateTime? _lastFedSeen;
+  bool _wasNear = false;
 
   @override
   void initState() {
     super.initState();
+    _target = _nav.radarTarget;
+    _anim.addListener(_onFrame);
+    _ble.addListener(_onBleChanged);
+    _nav.addListener(_onNavChanged);
+    _resolveTargetDetails();
+    if (widget.active) _resume();
+  }
 
-    _sweep = AnimationController(
-      vsync: this,
-      duration: const Duration(milliseconds: 2800),
-    )..repeat();
-
-    _lockedKey = widget.tagId?.toLowerCase();
-
-    _compass.start();
-    _compass.addListener(_onCompass);
-    _ble.addListener(_onBle);
-    _ble.acquire();
-
-    if (widget.latitude != null && widget.longitude != null) {
-      _updateGps();
-      _gpsTimer = Timer.periodic(
-        const Duration(seconds: 4),
-        (_) => _updateGps(),
-      );
+  @override
+  void didUpdateWidget(covariant RadarScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.active && !oldWidget.active) {
+      _resume();
+    } else if (!widget.active && oldWidget.active) {
+      _pause();
     }
   }
 
   @override
   void dispose() {
-    _gpsTimer?.cancel();
-    _sweep.dispose();
-    _compass.removeListener(_onCompass);
-    _compass.dispose();
-    _ble.removeListener(_onBle);
-    _ble.release();
+    _pause();
+    _ble.removeListener(_onBleChanged);
+    _nav.removeListener(_onNavChanged);
+    _anim.removeListener(_onFrame);
+    _anim.dispose();
     super.dispose();
   }
 
-  // -------------------------------------------------------------------
-  // Data
-  // -------------------------------------------------------------------
+  // ---------------------------------------------------------------------------
+  // lifecycle
+  // ---------------------------------------------------------------------------
 
-  BeaconSighting? get _target {
-    if (_lockedKey != null) return _ble.sightingFor(_lockedKey!);
-    final tags = _ble.barkTags;
-    return tags.isEmpty ? null : tags.first;
+  void _resume() {
+    if (_resumed) return;
+    _resumed = true;
+    _target = _nav.radarTarget;
+    _anim.repeat();
+    _ble.acquire();
+    _startCompass();
+    _startGps();
+    _resolveTargetDetails();
   }
 
-  void _onCompass() {
-    if (mounted) setState(() {});
+  void _pause() {
+    if (!_resumed) return;
+    _resumed = false;
+    _anim.stop();
+    _compassSub?.cancel();
+    _compassSub = null;
+    _gpsSub?.cancel();
+    _gpsSub = null;
+    _ble.release();
+    _rawHeading = null;
   }
 
-  void _onBle() {
-    final target = _target;
-    final heading = _compass.heading;
-
-    if (target != null) {
-      // Auto-lock onto the first tag so the sweep keeps one consistent tag.
-      _lockedKey ??= target.key;
-
-      // Feed each NEW reading + the heading at that moment to the sweep.
-      if (heading != null && target.lastSampleTime.isAfter(_lastFedSample)) {
-        _lastFedSample = target.lastSampleTime;
-        _finder.addSample(heading, target.rawRssi.toDouble());
-      }
-
-      if (_lastLevel != null && _lastLevel != target.proximity) {
-        HapticFeedback.mediumImpact();
-      }
-      _lastLevel = target.proximity;
-    }
-
-    if (mounted) setState(() {});
-  }
-
-  Future<void> _updateGps() async {
-  final lat = widget.latitude;
-  final lon = widget.longitude;
-
-  if (lat == null || lon == null) return;
-
-  try {
-    // Check whether Location Services are enabled.
-    final serviceEnabled = await Geolocator.isLocationServiceEnabled();
-
-    if (!serviceEnabled) {
-      if (!mounted) return;
-
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: const Text('Please turn on Location Services.'),
-          action: SnackBarAction(
-            label: 'Settings',
-            onPressed: () {
-              Geolocator.openLocationSettings();
-            },
-          ),
-        ),
-      );
-      return;
-    }
-
-    // Check current location permission.
-    var permission = await Geolocator.checkPermission();
-
-    // Request permission if it has not been granted.
-    if (permission == LocationPermission.denied) {
-      permission = await Geolocator.requestPermission();
-    }
-
-    // Permission was denied.
-    if (permission == LocationPermission.denied) {
-      return;
-    }
-
-    // Permission was permanently denied.
-    if (permission == LocationPermission.deniedForever) {
-      if (!mounted) return;
-
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: const Text(
-            'Location permission is permanently denied. Enable it in app settings.',
-          ),
-          action: SnackBarAction(
-            label: 'Settings',
-            onPressed: () {
-              Geolocator.openAppSettings();
-            },
-          ),
-        ),
-      );
-      return;
-    }
-
-    // Get the current phone location.
-    final position = await Geolocator.getCurrentPosition(
-      locationSettings: const LocationSettings(
-        accuracy: LocationAccuracy.high,
-        timeLimit: Duration(seconds: 6),
-      ),
-    );
-
+  void _onNavChanged() {
     if (!mounted) return;
-
+    final next = _nav.radarTarget;
+    if (identical(next, _target)) return;
     setState(() {
-      // Calculate bearing towards the saved pet location.
-      _gpsBearing = CompassService.normalize(
-        Geolocator.bearingBetween(
-          position.latitude,
-          position.longitude,
-          lat,
-          lon,
+      _target = next;
+      _autoKey = null;
+      _direction.reset();
+      _wasNear = false;
+    });
+    _resolveTargetDetails();
+    if (_resumed) _startGps();
+  }
+
+  // ---------------------------------------------------------------------------
+  // sensors
+  // ---------------------------------------------------------------------------
+
+  Future<void> _startCompass() async {
+    await _compassSub?.cancel();
+    _compassSub = null;
+
+    final available = await _compass.isAvailable();
+    if (!mounted || !_resumed) return;
+
+    if (!available) {
+      setState(() => _compassAvailable = false);
+      return;
+    }
+
+    setState(() => _compassAvailable = true);
+    _compassSub = _compass.readings.listen(
+      (reading) {
+        _rawHeading =
+            AngleUtils.normalize360(reading.magneticHeading + _declination);
+        if (reading.accuracy != _compassAccuracy && mounted) {
+          setState(() => _compassAccuracy = reading.accuracy);
+        }
+      },
+      onError: (Object _) {
+        if (mounted) setState(() => _compassAvailable = false);
+      },
+    );
+  }
+
+  Future<void> _startGps() async {
+    await _gpsSub?.cancel();
+    _gpsSub = null;
+
+    if (_target?.hasLocation != true) {
+      if (mounted) setState(() => _gpsMessage = null);
+      return;
+    }
+
+    try {
+      if (!await Geolocator.isLocationServiceEnabled()) {
+        if (mounted) {
+          setState(() => _gpsMessage = 'Turn on Location to track by GPS.');
+        }
+        return;
+      }
+
+      var permission = await Geolocator.checkPermission();
+      if (permission == LocationPermission.denied) {
+        permission = await Geolocator.requestPermission();
+      }
+      if (permission == LocationPermission.denied ||
+          permission == LocationPermission.deniedForever) {
+        if (mounted) {
+          setState(() => _gpsMessage =
+              'Location permission is needed to track by GPS.');
+        }
+        return;
+      }
+      if (!mounted || !_resumed) return;
+
+      setState(() => _gpsMessage = null);
+
+      _gpsSub = Geolocator.getPositionStream(
+        locationSettings: const LocationSettings(
+          accuracy: LocationAccuracy.best,
+          distanceFilter: 1,
         ),
+      ).listen(
+        (position) async {
+          final first = _position == null;
+          if (mounted) setState(() => _position = position);
+          if (first) {
+            final value = await _compass.declination(
+              position.latitude,
+              position.longitude,
+              position.altitude,
+            );
+            _declination = value;
+          }
+        },
+        onError: (Object e) {
+          if (mounted) {
+            setState(() => _gpsMessage = 'GPS signal lost. Trying again...');
+          }
+        },
       );
-
-      // Calculate distance towards the saved pet location.
-      _gpsDistance = Geolocator.distanceBetween(
-        position.latitude,
-        position.longitude,
-        lat,
-        lon,
-      );
-    });
-  } catch (e) {
-    debugPrint('GPS update error: $e');
-  }
-}
-  void _resetSweep() {
-    setState(() {
-      _finder.reset();
-      _lastFedSample = DateTime.fromMillisecondsSinceEpoch(0);
-    });
+    } catch (e) {
+      if (mounted) setState(() => _gpsMessage = 'GPS is unavailable.');
+    }
   }
 
-  void _calibrateAtOneMetre() {
+  // ---------------------------------------------------------------------------
+  // frame + bluetooth updates
+  // ---------------------------------------------------------------------------
+
+  void _onFrame() {
+    final raw = _rawHeading;
+    if (raw != null) {
+      _displayHeading = AngleUtils.smoothToward(_displayHeading, raw, 0.22);
+    }
+  }
+
+  BleDevice? _currentDevice() {
+    final target = _target;
+    if (target != null) {
+      final tagId = target.tagId;
+      return tagId == null ? null : _ble.deviceForTagId(tagId);
+    }
+
+    // Auto mode: stick with the chosen tag while it is still around.
+    final existing = _ble.deviceByKey(_autoKey);
+    if (existing != null && !existing.isOutOfRange(DateTime.now())) {
+      return existing;
+    }
+    final strongest = _ble.strongestTag;
+    _autoKey = strongest?.key;
+    return strongest;
+  }
+
+  void _onBleChanged() {
+    if (!mounted || !_resumed) return;
+
+    final now = DateTime.now();
+    final device = _currentDevice();
+
+    if (device != null && !device.isOutOfRange(now)) {
+      // Feed the direction estimator once per new advertisement.
+      if (_compassAvailable &&
+          _rawHeading != null &&
+          device.lastSeen != _lastFedSeen) {
+        _lastFedSeen = device.lastSeen;
+        _direction.add(_displayHeading, device.smoothedRssi, now);
+      }
+
+      // Little buzz when the tag first becomes "Near".
+      final near = device.level == ProximityLevel.near;
+      if (near && !_wasNear) HapticFeedback.mediumImpact();
+      _wasNear = near;
+
+      if (device.tagId != _infoTagId) _loadInfo(device.tagId);
+    } else {
+      _wasNear = false;
+    }
+
+    setState(() {});
+  }
+
+  Future<void> _loadInfo(String? tagId) async {
+    _infoTagId = tagId;
+    if (tagId == null) {
+      _info = null;
+      return;
+    }
+    _info = TagDirectory.instance.cached(tagId);
+    final info = await TagDirectory.instance.resolve(tagId);
+    if (mounted && _infoTagId == tagId) setState(() => _info = info);
+  }
+
+  /// A lost-pet report carries the pet id; look up the pet's Bluetooth tag id
+  /// (and photo) so the radar can switch to Bluetooth when we get close.
+  Future<void> _resolveTargetDetails() async {
     final target = _target;
     if (target == null) return;
-    Rssi.txPowerAt1m = target.smoothedRssi;
-    setState(() {});
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(
-          'Calibrated: ${target.smoothedRssi.toStringAsFixed(0)} dBm = 1 m',
-        ),
-      ),
-    );
-  }
 
-  // -------------------------------------------------------------------
-  // UI helpers
-  // -------------------------------------------------------------------
-
-  String get _searchingText => widget.petName == null
-      ? 'Searching for the pet tag...'
-      : 'Searching for ${widget.petName}\'s tag...';
-
-  String _formatMeters(double m) {
-    if (m >= 1000) return '${(m / 1000).toStringAsFixed(2)} km';
-    if (m < 10) return '${m.toStringAsFixed(1)} m';
-    return '${m.toStringAsFixed(0)} m';
-  }
-
-  String get _gpsDistanceText {
-    final d = _gpsDistance ?? widget.distance;
-    if (d == null) return 'Not available';
-    return _formatMeters(d);
-  }
-
-  String get _formattedLocation {
-    if (widget.latitude == null || widget.longitude == null) {
-      return 'Not available';
+    if (target.tagId != null) {
+      _loadInfo(target.tagId);
+      return;
     }
-    return '${widget.latitude!.toStringAsFixed(5)}, '
-        '${widget.longitude!.toStringAsFixed(5)}';
-  }
+    final petId = target.petId;
+    if (petId == null) return;
 
-  Widget _infoCard({
-    required IconData icon,
-    required String title,
-    required String value,
-    Color? valueColor,
-  }) {
-    return Container(
-      width: double.infinity,
-      margin: const EdgeInsets.only(bottom: 12),
-      padding: const EdgeInsets.all(16),
-      decoration: BoxDecoration(
-        color: AppColors.white,
-        borderRadius: BorderRadius.circular(15),
-      ),
-      child: Row(
-        children: [
-          Icon(icon, color: AppColors.secondaryBlue, size: 28),
-          const SizedBox(width: 15),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  title,
-                  style: const TextStyle(
-                    color: AppColors.primaryNavy,
-                    fontSize: 13,
-                  ),
-                ),
-                const SizedBox(height: 4),
-                Text(
-                  value,
-                  style: TextStyle(
-                    color: valueColor ?? AppColors.primaryNavy,
-                    fontSize: 17,
-                    fontWeight: FontWeight.bold,
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _stateBanner({
-    required IconData icon,
-    required String title,
-    required String message,
-    String? actionLabel,
-    VoidCallback? onAction,
-    Color color = AppColors.accentAmber,
-  }) {
-    return Container(
-      width: double.infinity,
-      margin: const EdgeInsets.only(bottom: 14),
-      padding: const EdgeInsets.all(14),
-      decoration: BoxDecoration(
-        color: color.withValues(alpha: 0.12),
-        borderRadius: BorderRadius.circular(14),
-        border: Border.all(color: color.withValues(alpha: 0.6)),
-      ),
-      child: Row(
-        children: [
-          Icon(icon, color: color),
-          const SizedBox(width: 12),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  title,
-                  style: const TextStyle(
-                    fontWeight: FontWeight.bold,
-                    color: AppColors.primaryNavy,
-                  ),
-                ),
-                const SizedBox(height: 2),
-                Text(
-                  message,
-                  style: const TextStyle(
-                    fontSize: 12,
-                    color: AppColors.primaryNavy,
-                  ),
-                ),
-              ],
-            ),
-          ),
-          if (actionLabel != null)
-            TextButton(onPressed: onAction, child: Text(actionLabel)),
-        ],
-      ),
-    );
-  }
-
-  Widget? _readinessBanner() {
-    switch (_ble.readiness) {
-      case BleReadiness.ready:
-        return null;
-      case BleReadiness.bluetoothOff:
-        return _stateBanner(
-          icon: Icons.bluetooth_disabled,
-          title: 'Bluetooth is off',
-          message: 'Turn Bluetooth on to detect the pet tag.',
-          actionLabel: 'Turn on',
-          onAction: () => _ble.turnOnBluetooth(),
+    try {
+      final pet = await _petService.getPetById(petId);
+      if (!mounted || pet == null || !identical(_target, target)) return;
+      setState(() {
+        _target = target.copyWith(
+          tagId: pet.tagId,
+          photoBase64: target.photoBase64 ?? pet.photoBase64,
         );
-      case BleReadiness.permissionDenied:
-        return _stateBanner(
-          icon: Icons.lock_outline,
-          title: 'Permission needed',
-          message: 'Allow Nearby devices and Location to scan for pet tags.',
-          actionLabel: 'Allow',
-          onAction: () => _ble.startScan(),
-        );
-      case BleReadiness.permissionPermanentlyDenied:
-        return _stateBanner(
-          icon: Icons.lock_outline,
-          title: 'Permission blocked',
-          message: 'Open app settings and allow Nearby devices + Location.',
-          actionLabel: 'Settings',
-          onAction: () => _ble.openAppPermissionSettings(),
-        );
-      case BleReadiness.locationOff:
-        return _stateBanner(
-          icon: Icons.location_off,
-          title: 'Location is off',
-          message: 'Android needs Location ON to scan for Bluetooth tags.',
-          actionLabel: 'Open',
-          onAction: () => _ble.openLocationSettings(),
-        );
-      case BleReadiness.unsupported:
-        return _stateBanner(
-          icon: Icons.error_outline,
-          title: 'Bluetooth LE not supported',
-          message: 'This phone cannot scan for Bluetooth Low Energy tags.',
-          color: Colors.red,
-        );
+      });
+      _loadInfo(pet.tagId);
+    } catch (_) {
+      // Offline: GPS tracking still works.
     }
   }
 
-  // -------------------------------------------------------------------
-  // Build
-  // -------------------------------------------------------------------
+  // ---------------------------------------------------------------------------
+  // target picker / actions
+  // ---------------------------------------------------------------------------
 
-  @override
-  Widget build(BuildContext context) {
-    final target = _target;
-    final lost = target != null && _ble.isLost(target);
-    final heading = _compass.heading;
-    final estimate = _finder.estimate();
-
-    final title = target?.title ?? widget.petName ?? 'Nearby Pet';
-    final level = target?.proximity;
-
-    final banner = _readinessBanner();
-
-    return Scaffold(
-      backgroundColor: AppColors.background,
-      appBar: AppBar(
-        title: const Text(
-          'Pet Radar',
-          style: TextStyle(color: AppColors.white, fontWeight: FontWeight.bold),
-        ),
-        backgroundColor: AppColors.primaryNavy,
-        iconTheme: const IconThemeData(color: AppColors.white),
-        actions: [
-          IconButton(
-            tooltip: 'Calibrate: tag is 1 m away',
-            icon: const Icon(Icons.tune),
-            onPressed: target == null ? null : _calibrateAtOneMetre,
-          ),
-          IconButton(
-            tooltip: 'Restart direction sweep',
-            icon: const Icon(Icons.restart_alt),
-            onPressed: _resetSweep,
-          ),
-        ],
-      ),
-      body: SingleChildScrollView(
-        padding: const EdgeInsets.all(20),
-        child: Column(
-          children: [
-            if (banner != null) banner,
-
-            // ---- headline ------------------------------------------------
-            Text(
-              target == null
-                  ? _searchingText
-                  : lost
-                  ? '$title - signal lost'
-                  : '$title is nearby!',
-              textAlign: TextAlign.center,
-              style: const TextStyle(
-                fontSize: 23,
-                fontWeight: FontWeight.bold,
-                color: AppColors.primaryNavy,
-              ),
-            ),
-            const SizedBox(height: 8),
-            if (level != null && !lost)
-              _ProximityChip(level: level)
-            else
-              Text(
-                target == null
-                    ? 'Make sure the other phone is broadcasting as a pet tag.'
-                    : 'Walk around to find the signal again.',
-                textAlign: TextAlign.center,
-                style: const TextStyle(color: AppColors.primaryNavy),
-              ),
-
-            const SizedBox(height: 18),
-
-            // ---- the radar ----------------------------------------------
-            LayoutBuilder(
-              builder: (context, constraints) {
-                final size = math.min(constraints.maxWidth, 340.0);
-                return Center(
-                  child: SizedBox(
-                    width: size,
-                    height: size,
-                    child: AnimatedBuilder(
-                      animation: _sweep,
-                      builder: (context, _) {
-                        return CustomPaint(
-                          painter: _RadarPainter(
-                            heading: heading ?? 0,
-                            hasCompass: heading != null,
-                            sweepAngle: _sweep.value * 2 * math.pi,
-                            rssi: (target == null || lost)
-                                ? null
-                                : target.smoothedRssi,
-                            tagBearing: estimate?.bearing,
-                            tagConfidence: estimate?.confidence ?? 0,
-                            gpsBearing: _gpsBearing,
-                            sectors: _finder.normalizedBins,
-                            pulse: _sweep.value,
-                          ),
+  Future<void> _chooseTarget() async {
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      showDragHandle: true,
+      builder: (sheetContext) {
+        final scheme = Theme.of(sheetContext).colorScheme;
+        return DraggableScrollableSheet(
+          expand: false,
+          initialChildSize: 0.6,
+          minChildSize: 0.35,
+          maxChildSize: 0.9,
+          builder: (context, controller) {
+            final tags = _ble.tags;
+            return ListView(
+              controller: controller,
+              padding: const EdgeInsets.fromLTRB(20, 0, 20, 24),
+              children: [
+                const Text(
+                  'Choose what to track',
+                  style: TextStyle(fontSize: 20, fontWeight: FontWeight.w900),
+                ),
+                const SizedBox(height: 12),
+                ListTile(
+                  leading: const Icon(Icons.auto_awesome),
+                  title: const Text('Automatic'),
+                  subtitle: const Text('Follow the strongest pet tag nearby'),
+                  selected: _target == null,
+                  onTap: () {
+                    Navigator.pop(sheetContext);
+                    _nav.setRadarTarget(null);
+                  },
+                ),
+                if (tags.isNotEmpty) ...[
+                  const SectionHeader('Pet tags in range'),
+                  ...tags.map(
+                    (d) => ListTile(
+                      leading: const Icon(Icons.bluetooth),
+                      title: Text(d.displayName),
+                      subtitle: Text('${d.level.label} • ${d.rssi} dBm'),
+                      onTap: () {
+                        Navigator.pop(sheetContext);
+                        final info =
+                            d.tagId == null ? null : TagDirectory.instance.cached(d.tagId!);
+                        final pet = info?.pet;
+                        _nav.setRadarTarget(
+                          pet != null
+                              ? RadarTarget.fromPet(pet).copyWith(tagId: d.tagId)
+                              : RadarTarget(petName: d.displayName, tagId: d.tagId),
                         );
                       },
                     ),
                   ),
-                );
-              },
-            ),
-
-            const SizedBox(height: 10),
-            _compassReadout(heading),
-            const SizedBox(height: 14),
-
-            _guidanceCard(target, lost, estimate),
-
-            const SizedBox(height: 14),
-
-            // ---- details -------------------------------------------------
-            _infoCard(
-              icon: Icons.pets,
-              title: 'Pet Name',
-              value: target?.title ?? widget.petName ?? 'Not available',
-            ),
-            _infoCard(
-              icon: Icons.bluetooth_connected,
-              title: 'Bluetooth signal (RSSI)',
-              value: target == null || lost
-                  ? 'No signal'
-                  : '${target.smoothedRssi.toStringAsFixed(0)} dBm  '
-                        '(raw ${target.rawRssi})',
-              valueColor: level?.color,
-            ),
-            _infoCard(
-              icon: Icons.social_distance,
-              title: 'Estimated distance (Bluetooth)',
-              value: target == null || lost
-                  ? 'Not available'
-                  : '~ ${_formatMeters(target.distanceMeters)}',
-            ),
-            if (widget.latitude != null) ...[
-              _infoCard(
-                icon: Icons.gps_fixed,
-                title: 'Distance from you (GPS)',
-                value: _gpsDistanceText,
-              ),
-              _infoCard(
-                icon: Icons.location_on,
-                title: 'Pet Location',
-                value: _formattedLocation,
-              ),
-            ],
-
-            Container(
-              width: double.infinity,
-              padding: const EdgeInsets.all(15),
-              decoration: BoxDecoration(
-                color: AppColors.white,
-                borderRadius: BorderRadius.circular(15),
-              ),
-              child: const Text(
-                'Distance is an estimate from Bluetooth signal strength. '
-                'Walls, your body and the phone angle change it, so use it '
-                'as a "warmer / colder" guide.',
-                textAlign: TextAlign.center,
-                style: TextStyle(color: AppColors.primaryNavy, fontSize: 12),
-              ),
-            ),
-            const SizedBox(height: 20),
-          ],
-        ),
-      ),
+                ],
+                const SectionHeader('Lost pet reports (GPS)'),
+                FutureBuilder<List<Map<String, dynamic>>>(
+                  future: _petService.getLostPetLocations(),
+                  builder: (context, snapshot) {
+                    if (snapshot.connectionState != ConnectionState.done) {
+                      return const Padding(
+                        padding: EdgeInsets.all(16),
+                        child: Center(child: CircularProgressIndicator()),
+                      );
+                    }
+                    final reports = snapshot.data ?? const [];
+                    if (snapshot.hasError || reports.isEmpty) {
+                      return Padding(
+                        padding: const EdgeInsets.all(12),
+                        child: Text(
+                          snapshot.hasError
+                              ? 'Could not load lost pet reports.'
+                              : 'No active lost pet reports.',
+                          style: TextStyle(color: scheme.onSurfaceVariant),
+                        ),
+                      );
+                    }
+                    return Column(
+                      children: reports
+                          .where((r) => r['latitude'] is num && r['longitude'] is num)
+                          .map(
+                            (r) => ListTile(
+                              leading: PetAvatar(
+                                photoBase64: r['photoBase64']?.toString(),
+                                size: 40,
+                              ),
+                              title: Text((r['petname'] ?? 'Lost Pet').toString()),
+                              subtitle: Text((r['breed'] ?? 'Unknown').toString()),
+                              onTap: () {
+                                Navigator.pop(sheetContext);
+                                _nav.setRadarTarget(RadarTarget.fromReport(r));
+                              },
+                            ),
+                          )
+                          .toList(),
+                    );
+                  },
+                ),
+              ],
+            );
+          },
+        );
+      },
     );
   }
 
-  Widget _compassReadout(double? heading) {
-    if (!_compass.hasSensor) {
-      return const Text(
-        'This phone has no compass sensor - the dial will not rotate.',
-        textAlign: TextAlign.center,
-        style: TextStyle(color: Colors.red, fontSize: 12),
-      );
+  Future<void> _contactOwner(String email, String petName) async {
+    final subject = Uri.encodeComponent('BarkBeacon: I found $petName');
+    final uri = Uri.parse('mailto:$email?subject=$subject');
+    try {
+      final ok = await launchUrl(uri);
+      if (!ok && mounted) showAppSnack(context, 'No email app found. Owner email: $email');
+    } catch (_) {
+      if (mounted) showAppSnack(context, 'No email app found. Owner email: $email');
     }
-    if (heading == null) {
-      return const Text(
-        'Waiting for compass...',
-        style: TextStyle(color: AppColors.primaryNavy, fontSize: 12),
-      );
-    }
-    return Row(
-      mainAxisAlignment: MainAxisAlignment.center,
-      children: [
-        const Icon(Icons.explore, size: 18, color: AppColors.secondaryBlue),
-        const SizedBox(width: 6),
-        Text(
-          'Facing ${CompassService.cardinal(heading)}  '
-          '${heading.toStringAsFixed(0)}\u00B0',
-          style: const TextStyle(
-            color: AppColors.primaryNavy,
-            fontWeight: FontWeight.w600,
-          ),
-        ),
-      ],
-    );
   }
 
-  Widget _guidanceCard(
-    BeaconSighting? target,
-    bool lost,
-    DirectionEstimate? estimate,
-  ) {
-    String headline;
-    String detail;
-    IconData icon;
-    Color color = AppColors.secondaryBlue;
+  // ---------------------------------------------------------------------------
+  // build
+  // ---------------------------------------------------------------------------
 
-    if (target == null || lost) {
-      headline = 'No Bluetooth signal';
-      detail = 'Walk around slowly. Tags are heard from about 10-30 m.';
-      icon = Icons.bluetooth_searching;
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final palette = BarkPalette.of(context);
+    final now = DateTime.now();
+
+    final target = _target;
+    final device = _currentDevice();
+    final bleActive = device != null && !device.isOutOfRange(now);
+
+    // --- GPS numbers -------------------------------------------------------
+    double? gpsDistance;
+    double? gpsBearing;
+    final position = _position;
+    if (target != null && target.hasLocation && position != null) {
+      gpsDistance = Geolocator.distanceBetween(
+        position.latitude,
+        position.longitude,
+        target.latitude!,
+        target.longitude!,
+      );
+      gpsBearing = AngleUtils.normalize360(
+        Geolocator.bearingBetween(
+          position.latitude,
+          position.longitude,
+          target.latitude!,
+          target.longitude!,
+        ),
+      );
+    }
+
+    // --- choose the best source ----------------------------------------------
+    _RadarMode mode;
+    double? distance;
+    double? bearing;
+    double confidence = 0;
+    Color blipColor = palette.radarGlow;
+
+    if (bleActive) {
+      mode = _RadarMode.bluetooth;
+      distance = device.distanceMeters;
+      bearing = _compassAvailable ? _direction.bestHeading(now) : null;
+      confidence = _direction.confidence(now);
+      blipColor = _levelColor(palette, device.level);
+    } else if (gpsDistance != null) {
+      mode = _RadarMode.gps;
+      distance = gpsDistance;
+      bearing = gpsBearing;
+      confidence = 1;
+      blipColor = AppColors.accentAmber;
+    } else if (device != null) {
+      mode = _RadarMode.outOfRange;
     } else {
-      final trend = target.trendDb;
-      String trendText;
-      if (trend > 1.5) {
-        trendText = 'Getting closer';
-        icon = Icons.trending_up;
-        color = const Color(0xFF16A34A);
-      } else if (trend < -1.5) {
-        trendText = 'Moving away';
-        icon = Icons.trending_down;
-        color = const Color(0xFFDC2626);
-      } else {
-        trendText = 'Signal steady';
-        icon = Icons.trending_flat;
-      }
-
-      headline = '$trendText - ${target.proximity.label}';
-      if (estimate == null) {
-        detail = _compass.heading == null
-            ? target.proximity.hint
-            : 'Hold the phone flat and turn slowly on the spot '
-                  '(${(_finder.coverage * 100).toStringAsFixed(0)}% swept) '
-                  'to find the direction.';
-      } else {
-        final conf = (estimate.confidence * 100).toStringAsFixed(0);
-        detail =
-            'Pet is most likely towards '
-            '${CompassService.cardinal(estimate.bearing)} '
-            '(${estimate.bearing.toStringAsFixed(0)}\u00B0), confidence $conf%.';
-      }
+      mode = _RadarMode.searching;
     }
 
-    return Container(
-      width: double.infinity,
-      padding: const EdgeInsets.all(16),
-      decoration: BoxDecoration(
-        color: AppColors.white,
-        borderRadius: BorderRadius.circular(15),
-        border: Border.all(color: color.withValues(alpha: 0.5)),
+    final range = RadarLogic.rangeFor(distance);
+    final pet = _info?.pet;
+    final name = target?.petName ?? pet?.name ?? device?.displayName ?? 'Pet tag';
+    final photo = target?.photoBase64 ?? pet?.photoBase64;
+    final ownerName = target?.ownerName ?? (pet?.ownerName.isEmpty == false ? pet!.ownerName : null);
+    final ownerEmail = target?.ownerEmail ?? (pet?.ownerEmail.isEmpty == false ? pet!.ownerEmail : null);
+    final readiness = _ble.readiness;
+
+    return Scaffold(
+      appBar: AppBar(
+        centerTitle: true,
+        title: const Text('Pet Radar', style: TextStyle(fontWeight: FontWeight.w800)),
+        actions: [
+          IconButton(
+            tooltip: 'Choose target',
+            onPressed: _chooseTarget,
+            icon: const Icon(Icons.track_changes),
+          ),
+        ],
       ),
-      child: Row(
+      body: ListView(
+        padding: const EdgeInsets.fromLTRB(16, 4, 16, 24),
         children: [
-          Icon(icon, color: color, size: 30),
-          const SizedBox(width: 14),
-          Expanded(
+          // --- radar -------------------------------------------------------
+          Center(
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 380),
+              child: AspectRatio(
+                aspectRatio: 1,
+                child: AnimatedBuilder(
+                  animation: _anim,
+                  builder: (context, _) => CustomPaint(
+                    painter: RadarPainter(
+                      heading: _compassAvailable ? _displayHeading : 0,
+                      sweep: _anim.value,
+                      rangeMeters: range,
+                      palette: palette,
+                      blipColor: blipColor,
+                      distanceMeters: distance,
+                      bearing: bearing,
+                      directionConfidence: confidence,
+                      hasCompass: _compassAvailable,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+          const SizedBox(height: 6),
+          Center(
+            child: Text(
+              _compassAvailable
+                  ? 'Heading ${_displayHeading.round()}° ${AngleUtils.cardinal(_displayHeading)}'
+                  : 'Compass not available on this device',
+              style: TextStyle(
+                fontWeight: FontWeight.w700,
+                color: scheme.onSurfaceVariant,
+              ),
+            ),
+          ),
+          const SizedBox(height: 14),
+
+          // --- status ------------------------------------------------------
+          _statusCard(
+            context,
+            mode: mode,
+            device: device,
+            distance: distance,
+            bearing: bearing,
+            confidence: confidence,
+            name: name,
+          ),
+          const SizedBox(height: 12),
+
+          // --- warnings ----------------------------------------------------
+          if (readiness != BleReadiness.ready && mode != _RadarMode.gps)
+            _notice(
+              icon: Icons.bluetooth_disabled,
+              color: palette.warning,
+              title: readiness.title,
+              message: readiness.message,
+              actionLabel: readiness == BleReadiness.permissionBlocked
+                  ? 'Open app settings'
+                  : readiness == BleReadiness.locationServiceOff
+                      ? 'Open location settings'
+                      : 'Try again',
+              onAction: readiness == BleReadiness.permissionBlocked
+                  ? BlePermissions.openAppSettingsPage
+                  : readiness == BleReadiness.locationServiceOff
+                      ? BlePermissions.openLocationSettingsPage
+                      : _ble.retry,
+            ),
+          if (_gpsMessage != null)
+            _notice(
+              icon: Icons.gps_off,
+              color: palette.warning,
+              title: 'GPS',
+              message: _gpsMessage!,
+            ),
+          if (!_compassAvailable)
+            _notice(
+              icon: Icons.explore_off,
+              color: palette.warning,
+              title: 'Compass unavailable',
+              message: 'This phone has no compass sensor (or it is blocked), '
+                  'so the radar stays north-up and Bluetooth direction '
+                  'estimates are disabled. Distance still works.',
+            )
+          else if (_compassAccuracy <= 1)
+            _notice(
+              icon: Icons.explore,
+              color: palette.warning,
+              title: 'Calibrate the compass',
+              message: 'Wave your phone in a figure-8 motion a few times. '
+                  'Keep it away from magnets and metal.',
+            ),
+
+          // --- target card -------------------------------------------------
+          AppCard(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text(
-                  headline,
-                  style: const TextStyle(
-                    fontWeight: FontWeight.bold,
-                    fontSize: 16,
-                    color: AppColors.primaryNavy,
-                  ),
+                Row(
+                  children: [
+                    PetAvatar(photoBase64: photo, size: 56),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            _target == null && device == null
+                                ? 'No target yet'
+                                : name,
+                            style: const TextStyle(
+                              fontWeight: FontWeight.w900,
+                              fontSize: 17,
+                            ),
+                          ),
+                          Text(
+                            _targetSubtitle(device),
+                            style: TextStyle(
+                              fontSize: 12.5,
+                              color: scheme.onSurfaceVariant,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    if (_info?.isLost == true)
+                      StatusPill(label: 'LOST', color: palette.danger, filled: true),
+                  ],
                 ),
-                const SizedBox(height: 4),
-                Text(
-                  detail,
-                  style: const TextStyle(
-                    fontSize: 13,
-                    color: AppColors.primaryNavy,
+                if (ownerName != null || ownerEmail != null) ...[
+                  const Divider(height: 24),
+                  Row(
+                    children: [
+                      Icon(Icons.person_outline, color: scheme.primary),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              ownerName ?? 'Owner',
+                              style: const TextStyle(fontWeight: FontWeight.w800),
+                            ),
+                            if (ownerEmail != null)
+                              Text(
+                                ownerEmail,
+                                style: TextStyle(
+                                  fontSize: 12.5,
+                                  color: scheme.onSurfaceVariant,
+                                ),
+                              ),
+                          ],
+                        ),
+                      ),
+                      if (ownerEmail != null)
+                        FilledButton.tonal(
+                          onPressed: () => _contactOwner(ownerEmail, name),
+                          child: const Text('Contact'),
+                        ),
+                    ],
                   ),
+                ],
+                const SizedBox(height: 12),
+                Row(
+                  children: [
+                    Expanded(
+                      child: OutlinedButton.icon(
+                        onPressed: _chooseTarget,
+                        icon: const Icon(Icons.track_changes, size: 18),
+                        label: const Text('Choose target'),
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: OutlinedButton.icon(
+                        onPressed: () => setState(_direction.reset),
+                        icon: const Icon(Icons.refresh, size: 18),
+                        label: const Text('Reset sweep'),
+                      ),
+                    ),
+                  ],
                 ),
               ],
             ),
+          ),
+          const SizedBox(height: 12),
+          Text(
+            'Bluetooth gives distance, not direction. Turn slowly in a full '
+            'circle: the radar remembers where the signal was strongest and '
+            'shows an estimated direction. GPS bearing is used when the pet\'s '
+            'last-seen location is known.',
+            textAlign: TextAlign.center,
+            style: TextStyle(fontSize: 11.5, height: 1.4, color: scheme.onSurfaceVariant),
           ),
         ],
       ),
     );
   }
-}
 
-class _ProximityChip extends StatelessWidget {
-  const _ProximityChip({required this.level});
-
-  final ProximityLevel level;
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
-      decoration: BoxDecoration(
-        color: level.color,
-        borderRadius: BorderRadius.circular(20),
-      ),
-      child: Text(
-        level.label.toUpperCase(),
-        style: const TextStyle(
-          color: Colors.white,
-          fontWeight: FontWeight.bold,
-          letterSpacing: 1.2,
-        ),
-      ),
-    );
+  String _targetSubtitle(BleDevice? device) {
+    final target = _target;
+    final parts = <String>[];
+    final breed = target?.breed ?? _info?.pet?.breed;
+    if (breed != null && breed.isNotEmpty) parts.add(breed);
+    final tagId = target?.tagId ?? device?.tagId;
+    if (tagId != null) parts.add('Tag $tagId');
+    if (target == null && device == null) {
+      return 'Scanning for any BarkBeacon tag...';
+    }
+    return parts.isEmpty ? 'Tracking' : parts.join(' • ');
   }
-}
 
-/// Draws the compass-style radar.
-///
-/// Angles: the compass dial is drawn in "world" coordinates and then rotated
-/// by -heading, so north on the dial always points to real north while the
-/// phone's forward direction is always the top of the screen.
-class _RadarPainter extends CustomPainter {
-  _RadarPainter({
-    required this.heading,
-    required this.hasCompass,
-    required this.sweepAngle,
-    required this.rssi,
-    required this.tagBearing,
-    required this.tagConfidence,
-    required this.gpsBearing,
-    required this.sectors,
-    required this.pulse,
-  });
-
-  final double heading; // degrees
-  final bool hasCompass;
-  final double sweepAngle; // radians, 0..2pi, screen frame
-  final double? rssi; // null = no signal
-  final double? tagBearing; // compass degrees
-  final double tagConfidence;
-  final double? gpsBearing; // compass degrees
-  final List<double?> sectors;
-  final double pulse; // 0..1
-
-  static const Color _bg = Color(0xFF0B1B38);
-  static const Color _line = Color(0xFF3B82F6);
-  static const Color _glow = Color(0xFF38BDF8);
-
-  /// Screen angle (radians, 0 = up, clockwise) for a compass bearing.
-  double _screenAngle(double bearingDeg) =>
-      (bearingDeg - heading) * math.pi / 180;
-
-  Offset _polar(Offset c, double r, double screenAngle) => Offset(
-    c.dx + r * math.sin(screenAngle),
-    c.dy - r * math.cos(screenAngle),
-  );
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    final c = size.center(Offset.zero);
-    final outer = size.width / 2 - 4;
-    final dialRadius = outer - 26; // room for the rotating degree labels
-
-    // ---- background disc -------------------------------------------------
-    canvas.drawCircle(
-      c,
-      outer,
-      Paint()
-        ..shader = const RadialGradient(colors: [Color(0xFF12335F), _bg])
-            .createShader(Rect.fromCircle(center: c, radius: outer)),
-    );
-    canvas.drawCircle(
-      c,
-      outer,
-      Paint()
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = 3
-        ..color = _line,
-    );
-
-    // ---- direction sweep heat arcs (world frame, rotate with dial) --------
-    final sectorPaint = Paint()
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = 9
-      ..strokeCap = StrokeCap.butt;
-    for (var i = 0; i < sectors.length; i++) {
-      final v = sectors[i];
-      if (v == null) continue;
-      final startBearing = i * (360 / sectors.length);
-      final start = _screenAngle(startBearing) - math.pi / 2;
-      final sweepRad = (360 / sectors.length) * math.pi / 180;
-      sectorPaint.color = Color.lerp(
-        const Color(0xFF1E3A8A),
-        const Color(0xFF22C55E),
-        v,
-      )!.withValues(alpha: 0.35 + 0.65 * v);
-      canvas.drawArc(
-        Rect.fromCircle(center: c, radius: dialRadius + 8),
-        start,
-        sweepRad,
-        false,
-        sectorPaint,
-      );
-    }
-
-    // ---- range rings (Near / Medium / Far) --------------------------------
-    final ringPaint = Paint()
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = 1.5
-      ..color = _line.withValues(alpha: 0.7);
-    final nearR = dialRadius * Rssi.nearRingFraction;
-    final midR = dialRadius * Rssi.mediumRingFraction;
-    canvas.drawCircle(c, nearR, ringPaint);
-    canvas.drawCircle(c, midR, ringPaint);
-    canvas.drawCircle(c, dialRadius, ringPaint);
-
-    _drawRingLabel(canvas, c, nearR, 'NEAR');
-    _drawRingLabel(canvas, c, midR, 'MEDIUM');
-    _drawRingLabel(canvas, c, dialRadius, 'FAR');
-
-    // ---- rotating compass ticks + labels ----------------------------------
-    for (var deg = 0; deg < 360; deg += 10) {
-      final a = _screenAngle(deg.toDouble());
-      final isMajor = deg % 90 == 0;
-      final isMid = deg % 30 == 0;
-      final len = isMajor ? 14.0 : (isMid ? 9.0 : 5.0);
-      canvas.drawLine(
-        _polar(c, dialRadius - len, a),
-        _polar(c, dialRadius, a),
-        Paint()
-          ..strokeWidth = isMajor ? 2.5 : 1.2
-          ..color = deg == 0
-              ? const Color(0xFFEF4444)
-              : Colors.white.withValues(alpha: isMid ? 0.9 : 0.45),
-      );
-    }
-
-    const cardinals = {0: 'N', 90: 'E', 180: 'S', 270: 'W'};
-    cardinals.forEach((deg, label) {
-      final a = _screenAngle(deg.toDouble());
-      _drawText(
-        canvas,
-        label,
-        _polar(c, dialRadius + 14, a),
-        fontSize: 16,
-        color: deg == 0 ? const Color(0xFFEF4444) : Colors.white,
-        bold: true,
-      );
-    });
-    for (final deg in [45, 135, 225, 315]) {
-      final labels = {45: 'NE', 135: 'SE', 225: 'SW', 315: 'NW'};
-      _drawText(
-        canvas,
-        labels[deg]!,
-        _polar(c, dialRadius + 14, _screenAngle(deg.toDouble())),
-        fontSize: 10,
-        color: Colors.white70,
-      );
-    }
-
-    // ---- cross hairs ------------------------------------------------------
-    final cross = Paint()
-      ..strokeWidth = 1
-      ..color = _line.withValues(alpha: 0.35);
-    canvas.drawLine(
-      Offset(c.dx - dialRadius, c.dy),
-      Offset(c.dx + dialRadius, c.dy),
-      cross,
-    );
-    canvas.drawLine(
-      Offset(c.dx, c.dy - dialRadius),
-      Offset(c.dx, c.dy + dialRadius),
-      cross,
-    );
-
-    // ---- sweeping beam (screen frame, fades behind the leading edge) -------
-    const wedges = 28;
-    const wedgeWidth = 0.045; // radians per wedge (~72 deg trail in total)
-    final lead = sweepAngle - math.pi / 2; // canvas angle: 0 = east, clockwise
-    for (var i = 0; i < wedges; i++) {
-      canvas.drawArc(
-        Rect.fromCircle(center: c, radius: dialRadius),
-        lead - (i + 1) * wedgeWidth,
-        wedgeWidth,
-        true,
-        Paint()..color = _glow.withValues(alpha: 0.32 * (1 - i / wedges)),
-      );
-    }
-    canvas.drawLine(
-      c,
-      _polar(c, dialRadius, sweepAngle),
-      Paint()
-        ..strokeWidth = 2
-        ..color = _glow.withValues(alpha: 0.9),
-    );
-
-    // ---- GPS bearing marker (amber triangle on the rim) --------------------
-    if (gpsBearing != null) {
-      _drawRimTriangle(
-        canvas,
-        c,
-        dialRadius,
-        _screenAngle(gpsBearing!),
-        AppColors.accentAmber,
-      );
-    }
-
-    // ---- direction estimate cone ------------------------------------------
-    if (tagBearing != null && rssi != null) {
-      final a = _screenAngle(tagBearing!);
-      final cone = Paint()
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = 2
-        ..color = const Color(0xFF22C55E)
-            .withValues(alpha: 0.5 + 0.4 * tagConfidence);
-      canvas.drawLine(c, _polar(c, dialRadius, a), cone);
-    }
-
-    // ---- pet blip ----------------------------------------------------------
-    if (rssi != null) {
-      final fraction = Rssi.radarFraction(rssi!);
-      final r = dialRadius * fraction;
-      final level = Rssi.classify(rssi!);
-      final color = level.color;
-
-      if (tagBearing != null) {
-        final pos = _polar(c, r, _screenAngle(tagBearing!));
-        _drawBlip(canvas, pos, color);
-      } else {
-        // Direction unknown yet: show a pulsing ring at the right distance
-        // so the user can already see Near / Medium / Far.
-        final ringPulse = Paint()
-          ..style = PaintingStyle.stroke
-          ..strokeWidth = 3
-          ..color = color.withValues(alpha: 0.9 - 0.5 * pulse);
-        canvas.drawCircle(c, r, ringPulse);
-        canvas.drawCircle(
-          c,
-          r + 10 * pulse,
-          Paint()
-            ..style = PaintingStyle.stroke
-            ..strokeWidth = 1.5
-            ..color = color.withValues(alpha: 0.4 * (1 - pulse)),
-        );
-        _drawText(
-          canvas,
-          'turn slowly to find direction',
-          Offset(c.dx, c.dy + dialRadius * 0.18),
-          fontSize: 10,
-          color: Colors.white70,
-        );
-      }
-    }
-
-    // ---- centre: you -------------------------------------------------------
-    canvas.drawCircle(c, 9, Paint()..color = Colors.white);
-    canvas.drawCircle(c, 5, Paint()..color = _line);
-
-    // Fixed "phone forward" marker at the top of the screen.
-    final top = Path()
-      ..moveTo(c.dx, c.dy - outer + 2)
-      ..lineTo(c.dx - 8, c.dy - outer + 18)
-      ..lineTo(c.dx + 8, c.dy - outer + 18)
-      ..close();
-    canvas.drawPath(top, Paint()..color = Colors.white);
-
-    if (!hasCompass) {
-      _drawText(
-        canvas,
-        'no compass',
-        Offset(c.dx, c.dy + dialRadius * 0.55),
-        fontSize: 11,
-        color: Colors.redAccent,
-      );
+  Color _levelColor(BarkPalette palette, ProximityLevel level) {
+    switch (level) {
+      case ProximityLevel.near:
+        return palette.success;
+      case ProximityLevel.medium:
+        return palette.warning;
+      case ProximityLevel.far:
+        return palette.danger;
     }
   }
 
-  void _drawBlip(Canvas canvas, Offset pos, Color color) {
-    final grow = 6 + 10 * pulse;
-    canvas.drawCircle(
-      pos,
-      grow,
-      Paint()..color = color.withValues(alpha: 0.35 * (1 - pulse)),
-    );
-    canvas.drawCircle(pos, 11, Paint()..color = color);
-    canvas.drawCircle(
-      pos,
-      11,
-      Paint()
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = 2
-        ..color = Colors.white,
-    );
-    // little paw-ish dot
-    canvas.drawCircle(pos, 3.5, Paint()..color = Colors.white);
-  }
-
-  void _drawRimTriangle(
-    Canvas canvas,
-    Offset c,
-    double radius,
-    double screenAngle,
-    Color color,
-  ) {
-    final tip = _polar(c, radius - 2, screenAngle);
-    final left = _polar(c, radius - 18, screenAngle - 0.09);
-    final right = _polar(c, radius - 18, screenAngle + 0.09);
-    final path = Path()
-      ..moveTo(tip.dx, tip.dy)
-      ..lineTo(left.dx, left.dy)
-      ..lineTo(right.dx, right.dy)
-      ..close();
-    canvas.drawPath(path, Paint()..color = color);
-  }
-
-  void _drawRingLabel(Canvas canvas, Offset c, double r, String text) {
-    // Always drawn upright on the lower-right, not rotating with the dial.
-    final pos = Offset(c.dx + r * 0.707 + 2, c.dy + r * 0.707 + 2);
-    _drawText(canvas, text, pos, fontSize: 8, color: Colors.white54);
-  }
-
-  void _drawText(
-    Canvas canvas,
-    String text,
-    Offset center, {
-    double fontSize = 12,
-    Color color = Colors.white,
-    bool bold = false,
+  Widget _statusCard(
+    BuildContext context, {
+    required _RadarMode mode,
+    required BleDevice? device,
+    required double? distance,
+    required double? bearing,
+    required double confidence,
+    required String name,
   }) {
-    final tp = TextPainter(
-      text: TextSpan(
-        text: text,
-        style: TextStyle(
-          color: color,
-          fontSize: fontSize,
-          fontWeight: bold ? FontWeight.bold : FontWeight.normal,
-        ),
+    final scheme = Theme.of(context).colorScheme;
+    final palette = BarkPalette.of(context);
+
+    String statusLabel;
+    Color statusColor;
+    IconData statusIcon;
+    switch (mode) {
+      case _RadarMode.bluetooth:
+        statusLabel = 'Nearby';
+        statusColor = palette.success;
+        statusIcon = Icons.bluetooth_connected;
+        break;
+      case _RadarMode.gps:
+        statusLabel = 'GPS tracking';
+        statusColor = AppColors.accentAmber;
+        statusIcon = Icons.gps_fixed;
+        break;
+      case _RadarMode.outOfRange:
+        statusLabel = 'Out of range';
+        statusColor = palette.danger;
+        statusIcon = Icons.signal_wifi_off;
+        break;
+      case _RadarMode.searching:
+        statusLabel = 'Searching';
+        statusColor = scheme.primary;
+        statusIcon = Icons.search;
+        break;
+    }
+
+    // guidance sentence
+    String guidance;
+    switch (mode) {
+      case _RadarMode.bluetooth:
+        if (bearing != null && _compassAvailable) {
+          final rel = RadarLogic.relativeAngle(bearing, _displayHeading);
+          guidance = confidence >= 0.35
+              ? '${RadarLogic.turnInstruction(rel)}  (estimated)'
+              : 'Direction is a rough guess — keep turning slowly.';
+        } else if (_compassAvailable) {
+          guidance = 'Turn slowly in a full circle to find the direction.';
+        } else {
+          guidance = 'Walk around and watch whether the signal gets warmer.';
+        }
+        break;
+      case _RadarMode.gps:
+        guidance = bearing == null
+            ? 'Waiting for compass...'
+            : _compassAvailable
+                ? RadarLogic.turnInstruction(
+                    RadarLogic.relativeAngle(bearing, _displayHeading),
+                  )
+                : 'Head ${AngleUtils.cardinal(bearing)} (${bearing.round()}°)';
+        break;
+      case _RadarMode.outOfRange:
+        guidance = 'Signal lost. Move around or get closer to the last place it was seen.';
+        break;
+      case _RadarMode.searching:
+        guidance = _target?.hasLocation == true
+            ? 'Getting your GPS position...'
+            : 'Scanning for the pet tag. Make sure the other phone is in Tag Mode.';
+        break;
+    }
+
+    final trend = device?.trend ?? SignalTrend.steady;
+    final showTrend = mode == _RadarMode.bluetooth && trend != SignalTrend.steady;
+
+    return AppCard(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Wrap(
+            spacing: 8,
+            runSpacing: 6,
+            children: [
+              StatusPill(label: statusLabel, color: statusColor, icon: statusIcon, filled: true),
+              if (mode == _RadarMode.bluetooth && device != null)
+                StatusPill(
+                  label: device.level.label,
+                  color: _levelColor(palette, device.level),
+                  icon: Icons.near_me,
+                ),
+              if (showTrend)
+                StatusPill(
+                  label: trend == SignalTrend.warmer ? 'Getting warmer' : 'Getting colder',
+                  color: trend == SignalTrend.warmer ? palette.success : palette.danger,
+                  icon: trend == SignalTrend.warmer
+                      ? Icons.local_fire_department
+                      : Icons.ac_unit,
+                ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.end,
+            children: [
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      mode == _RadarMode.bluetooth ? 'Estimated distance' : 'Distance',
+                      style: TextStyle(fontSize: 12, color: scheme.onSurfaceVariant),
+                    ),
+                    Text(
+                      mode == _RadarMode.bluetooth && distance != null
+                          ? '≈ ${RadarLogic.formatDistance(distance)}'
+                          : RadarLogic.formatDistance(distance),
+                      style: const TextStyle(fontSize: 30, fontWeight: FontWeight.w900),
+                    ),
+                  ],
+                ),
+              ),
+              if (mode == _RadarMode.bluetooth && device != null)
+                Column(
+                  crossAxisAlignment: CrossAxisAlignment.end,
+                  children: [
+                    SignalBars(
+                      level: signalBars(device.smoothedRssi),
+                      color: _levelColor(palette, device.level),
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      '${device.smoothedRssi.round()} dBm',
+                      style: TextStyle(fontSize: 12, color: scheme.onSurfaceVariant),
+                    ),
+                  ],
+                ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Icon(Icons.navigation_rounded, size: 18, color: scheme.primary),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  guidance,
+                  style: const TextStyle(fontWeight: FontWeight.w700, height: 1.35),
+                ),
+              ),
+            ],
+          ),
+          if (mode == _RadarMode.bluetooth && bearing != null && confidence > 0) ...[
+            const SizedBox(height: 10),
+            Row(
+              children: [
+                Text(
+                  'Direction confidence',
+                  style: TextStyle(fontSize: 11.5, color: scheme.onSurfaceVariant),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: ClipRRect(
+                    borderRadius: BorderRadius.circular(6),
+                    child: LinearProgressIndicator(
+                      value: confidence,
+                      minHeight: 6,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ],
+        ],
       ),
-      textDirection: TextDirection.ltr,
-    )..layout();
-    tp.paint(canvas, center - Offset(tp.width / 2, tp.height / 2));
+    );
   }
 
-  @override
-  bool shouldRepaint(covariant _RadarPainter old) => true;
+  Widget _notice({
+    required IconData icon,
+    required Color color,
+    required String title,
+    required String message,
+    String? actionLabel,
+    Future<void> Function()? onAction,
+  }) {
+    return AppCard(
+      margin: const EdgeInsets.only(bottom: 12),
+      borderColor: color,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Icon(icon, color: color),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(title, style: const TextStyle(fontWeight: FontWeight.w900)),
+                    const SizedBox(height: 2),
+                    Text(message, style: const TextStyle(fontSize: 12.5, height: 1.35)),
+                  ],
+                ),
+              ),
+            ],
+          ),
+          if (actionLabel != null && onAction != null)
+            Align(
+              alignment: Alignment.centerRight,
+              child: TextButton(onPressed: onAction, child: Text(actionLabel)),
+            ),
+        ],
+      ),
+    );
+  }
 }

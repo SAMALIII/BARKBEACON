@@ -1,6 +1,7 @@
 import 'dart:math' as math;
 
-import 'compass_service.dart';
+
+import '../core/angle_utils.dart';
 
 /// Result of the direction sweep.
 class DirectionEstimate {
@@ -41,7 +42,7 @@ class DirectionFinder {
 
   void addSample(double headingDegrees, double rssi) {
     final idx =
-        (CompassService.normalize(headingDegrees) / binSize).floor() % binCount;
+        (AngleUtils.normalize360(headingDegrees) / binSize).floor() % binCount;
     final old = _bins[idx];
     _bins[idx] = old == null ? rssi : 0.5 * old + 0.5 * rssi;
   }
@@ -104,7 +105,7 @@ class DirectionFinder {
       y += weight * math.cos(angle);
     }
 
-    final bearing = CompassService.normalize(math.atan2(x, y) * 180 / math.pi);
+    final bearing = AngleUtils.normalize360(math.atan2(x, y) * 180 / math.pi);
     final confidence =
         ((spread / 10).clamp(0.0, 1.0) * (filled / 24).clamp(0.0, 1.0));
     return DirectionEstimate(

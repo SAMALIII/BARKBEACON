@@ -1,32 +1,24 @@
 # BARKBEACON
-Community Lost Pet Finder &amp; Proximity Radar - Industry Mentored Project
+Community Lost Pet Finder & Proximity Radar – Industry Mentored Project
 
-Member 1 - Project Manager & Backend Integration Developer
+| Member | Role |
+|---|---|
+| Member 1 – Pethmi | Project Manager & Backend / System Integration |
+| Member 2 – Nehaara | UI/UX & Frontend |
+| Member 3 – Onela | GPS, Location & Sensor Integration |
+| Member 4 – Ismail | Bluetooth & Proximity Detection |
 
-Member 2 - QA Lead & UI/UX / Frontend Developer
+## Technologies
+Flutter · Dart · Firebase / Cloud Firestore · OpenStreetMap (flutter_map) · Bluetooth Low Energy (flutter_blue_plus + native Android advertiser) · GPS (geolocator) · Compass (native rotation-vector sensor)
 
-Member 3 - Firebase, Maps & Location Developer
+## Run
+```bash
+flutter pub get
+flutter run            # physical Android phone recommended (BLE + compass)
+flutter test           # unit tests for proximity, radar logic, validation
+```
+Requires Android 5+ (BLE advertising for Tag Mode). See `docs/` for the two-phone test guide, limitations and change summary.
 
-Member 4 - Bluetooth & Sensor Developer
-
-
-TECHNOLOGIES USED 
-- Flutter
-- Dart
-- Firebase / Cloud Firestore
-- Google Maps
-- Bluetooth Low Energy (BLE)
-- GPS / Location Services
-- Smartphone Sensors
-
-
-## Member 4 - Bluetooth & Proximity Detection (implemented)
-
-* Real BLE scanning, tag detection, RSSI smoothing, Near / Medium / Far classification
-* Compass-rotating Pet Radar with a direction sweep and GPS bearing marker
-* "Use this phone as a pet tag" mode (second Android phone broadcasts a BarkBeacon tag)
-* Bluetooth test-evidence screen (CSV export) and unit tests
-
-See `docs/MEMBER4_BLUETOOTH_GUIDE.md` and `docs/BLUETOOTH_TEST_PLAN.md`.
-
-Run: `flutter pub get` then `flutter run` on two physical Android phones (BLE does not work on emulators).
+## Features
+Register pets (photo, owner name/email, tag ID) · Report / edit / resolve lost pets on a map · Bluetooth scanner with
+Near/Medium/Far · Rotating compass radar (GPS + Bluetooth) · Phone-as-pet-tag mode · Light/Dark mode

@@ -1,570 +1,631 @@
 import 'package:flutter/material.dart';
 
-import '../services/ble_models.dart';
+import '../app_colors.dart';
+import '../core/proximity.dart';
+import '../models/pet.dart';
+import '../services/app_nav.dart';
+import '../services/ble_permissions.dart';
 import '../services/ble_service.dart';
-import 'ble_test_screen.dart';
-import 'home_screen.dart';
-import 'map_screen.dart';
-import 'pet_tag_screen.dart';
-import 'profile_screen.dart';
-import 'radar_screen.dart';
+import '../services/tag_directory.dart';
+import '../widgets/app_widgets.dart';
+import 'tag_mode_screen.dart';
 
-/// Real Bluetooth Low Energy scanner.
-///
-/// Lists nearby BarkBeacon pet tags (recognised from their advertisement),
-/// shows live RSSI + Near / Medium / Far, and opens the radar for a tag.
+/// Real Bluetooth Low Energy scanner. Shows BarkBeacon pet tags (verified by
+/// the BarkBeacon service UUID / tag id) with live signal strength and a
+/// Near / Medium / Far estimate. Other BLE devices are listed separately.
 class BluetoothScannerScreen extends StatefulWidget {
-  const BluetoothScannerScreen({super.key});
+  const BluetoothScannerScreen({super.key, this.active = true});
 
-  static const Color primaryBlue = Color(0xFF4169E1);
-  static const Color lightBlue = Color(0xFFEAF4FF);
+  final bool active;
 
   @override
   State<BluetoothScannerScreen> createState() => _BluetoothScannerScreenState();
 }
 
-class _BluetoothScannerScreenState extends State<BluetoothScannerScreen>
-    with WidgetsBindingObserver {
-  final BleService _ble = BleService.instance;
-
-  static const Color primaryBlue = BluetoothScannerScreen.primaryBlue;
-  static const Color lightBlue = BluetoothScannerScreen.lightBlue;
+class _BluetoothScannerScreenState extends State<BluetoothScannerScreen> {
+  final BleScanService _service = BleScanService.instance;
+  bool _acquired = false;
 
   @override
   void initState() {
     super.initState();
-    WidgetsBinding.instance.addObserver(this);
-    _ble.acquire();
+    if (widget.active) _resume();
+  }
+
+  @override
+  void didUpdateWidget(covariant BluetoothScannerScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.active && !oldWidget.active) {
+      _resume();
+    } else if (!widget.active && oldWidget.active) {
+      _pause();
+    }
+  }
+
+  void _resume() {
+    if (_acquired) return;
+    _acquired = true;
+    _service.acquire();
+  }
+
+  void _pause() {
+    if (!_acquired) return;
+    _acquired = false;
+    _service.release();
   }
 
   @override
   void dispose() {
-    WidgetsBinding.instance.removeObserver(this);
-    _ble.release();
+    _pause();
     super.dispose();
   }
 
-  @override
-  void didChangeAppLifecycleState(AppLifecycleState state) {
-    // The user may come back from Settings after granting a permission.
-    if (state == AppLifecycleState.resumed &&
-        _ble.readiness != BleReadiness.ready) {
-      _ble.startScan();
+  Color _levelColor(BuildContext context, ProximityLevel level) {
+    final palette = BarkPalette.of(context);
+    switch (level) {
+      case ProximityLevel.near:
+        return palette.success;
+      case ProximityLevel.medium:
+        return palette.warning;
+      case ProximityLevel.far:
+        return palette.danger;
     }
+  }
+
+  void _openRadarFor(BleDevice device, TagInfo? info) {
+    RadarTarget target;
+    final pet = info?.pet;
+    final report = info?.lostReport;
+
+    if (report != null) {
+      target = RadarTarget.fromReport(report).copyWith(tagId: device.tagId);
+    } else if (pet != null) {
+      target = RadarTarget.fromPet(pet).copyWith(tagId: device.tagId);
+    } else {
+      target = RadarTarget(petName: device.displayName, tagId: device.tagId);
+    }
+    AppNav.instance.openRadar(target);
+  }
+
+  void _showSettings() {
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      showDragHandle: true,
+      builder: (sheetContext) {
+        return StatefulBuilder(
+          builder: (context, setSheetState) {
+            final scheme = Theme.of(context).colorScheme;
+            final strongest = _service.strongestTag;
+
+            return SafeArea(
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(22, 0, 22, 22),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text(
+                      'Scanner settings',
+                      style: TextStyle(fontSize: 20, fontWeight: FontWeight.w900),
+                    ),
+                    const SizedBox(height: 16),
+                    const Text(
+                      'Distance calibration',
+                      style: TextStyle(fontWeight: FontWeight.w800),
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      'Signal strength at 1 metre: ${_service.txPowerAt1m} dBm. '
+                      'For better distance estimates, hold the tag exactly 1 m '
+                      'from this phone and tap Calibrate.',
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        height: 1.4,
+                        color: scheme.onSurfaceVariant,
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: FilledButton.tonal(
+                            onPressed: strongest == null
+                                ? null
+                                : () async {
+                                    await _service.calibrateAtOneMetre(strongest);
+                                    setSheetState(() {});
+                                    if (context.mounted) {
+                                      showAppSnack(
+                                        context,
+                                        'Calibrated: ${_service.txPowerAt1m} dBm at 1 m',
+                                      );
+                                    }
+                                  },
+                            child: const Text('Calibrate at 1 m'),
+                          ),
+                        ),
+                        const SizedBox(width: 10),
+                        OutlinedButton(
+                          onPressed: () async {
+                            await _service.resetCalibration();
+                            setSheetState(() {});
+                          },
+                          child: const Text('Reset'),
+                        ),
+                      ],
+                    ),
+                    if (strongest == null)
+                      Padding(
+                        padding: const EdgeInsets.only(top: 6),
+                        child: Text(
+                          'A pet tag must be in range to calibrate.',
+                          style: TextStyle(fontSize: 12, color: scheme.onSurfaceVariant),
+                        ),
+                      ),
+                    const Divider(height: 28),
+                    SwitchListTile(
+                      contentPadding: EdgeInsets.zero,
+                      title: const Text(
+                        'Simulated tag (testing)',
+                        style: TextStyle(fontWeight: FontWeight.w800),
+                      ),
+                      subtitle: const Text(
+                        'Adds a fake pet tag so you can test the scanner and radar '
+                        'on an emulator or without a second phone.',
+                        style: TextStyle(fontSize: 12.5),
+                      ),
+                      value: _service.simulationEnabled,
+                      onChanged: (value) {
+                        _service.setSimulation(value);
+                        setSheetState(() {});
+                      },
+                    ),
+                    if (_service.simulationEnabled) ...[
+                      Row(
+                        children: [
+                          const Text('Cold', style: TextStyle(fontSize: 12)),
+                          Expanded(
+                            child: Slider(
+                              min: -100,
+                              max: -40,
+                              divisions: 60,
+                              label: '${_service.simulatedRssi.round()} dBm',
+                              value: _service.simulatedRssi.clamp(-100.0, -40.0).toDouble(),
+                              onChanged: (value) {
+                                _service.setSimulatedRssi(value);
+                                setSheetState(() {});
+                              },
+                            ),
+                          ),
+                          const Text('Hot', style: TextStyle(fontSize: 12)),
+                        ],
+                      ),
+                      Center(
+                        child: Text(
+                          'Simulated signal: ${_service.simulatedRssi.round()} dBm',
+                          style: TextStyle(fontSize: 12, color: scheme.onSurfaceVariant),
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            );
+          },
+        );
+      },
+    );
   }
 
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      backgroundColor: Colors.white,
       appBar: AppBar(
-        backgroundColor: Colors.white,
-        elevation: 0,
-        foregroundColor: Colors.black,
         centerTitle: true,
         title: const Text(
           'Bluetooth Scanner',
-          style: TextStyle(fontWeight: FontWeight.bold),
+          style: TextStyle(fontWeight: FontWeight.w800),
         ),
         actions: [
           IconButton(
-            tooltip: 'Bluetooth test evidence',
-            icon: const Icon(Icons.science_outlined),
-            onPressed: () => Navigator.push(
-              context,
-              MaterialPageRoute(builder: (_) => const BleTestScreen()),
-            ),
-          ),
-          IconButton(
-            tooltip: 'Rescan',
-            icon: const Icon(Icons.refresh),
-            onPressed: () => _ble.rescan(),
+            tooltip: 'Scanner settings',
+            onPressed: _showSettings,
+            icon: const Icon(Icons.tune_rounded),
           ),
         ],
       ),
-      body: SafeArea(
-        child: Column(
-          children: [
-            Expanded(
-              child: ListenableBuilder(
-                listenable: _ble,
-                builder: (context, _) => _buildBody(context),
-              ),
-            ),
-            const _ScannerBottomBar(),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _buildBody(BuildContext context) {
-    final tags = _ble.barkTags;
-    final others = _ble.otherDevices;
-
-    return RefreshIndicator(
-      onRefresh: () => _ble.rescan(),
-      child: ListView(
-        physics: const AlwaysScrollableScrollPhysics(),
-        padding: const EdgeInsets.all(24),
-        children: [
-          Center(child: _ScanIcon(active: _ble.isScanning)),
-          const SizedBox(height: 22),
-          _statusCard(tags.length),
-          const SizedBox(height: 14),
-          _usePhoneAsTagCard(),
-          const SizedBox(height: 22),
-          const Text(
-            'Nearby Pet Tags',
-            style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
-          ),
-          const SizedBox(height: 12),
-          if (tags.isEmpty) _emptyTags(),
-          for (final tag in tags) _tagCard(context, tag),
-          const SizedBox(height: 10),
-          SwitchListTile(
-            contentPadding: EdgeInsets.zero,
-            activeColor: primaryBlue,
-            title: const Text('Show all Bluetooth devices'),
-            subtitle: const Text(
-              'For testing - other devices cannot be identified as pets.',
-              style: TextStyle(fontSize: 12),
-            ),
-            value: _ble.showAllDevices,
-            onChanged: (v) => _ble.showAllDevices = v,
-          ),
-          if (_ble.showAllDevices) ...[
-            const SizedBox(height: 6),
-            if (others.isEmpty)
-              const Padding(
-                padding: EdgeInsets.all(8),
-                child: Text('No other Bluetooth devices heard yet.'),
-              ),
-            for (final d in others) _otherCard(d),
-          ],
-          const SizedBox(height: 12),
-          const _TagLimitNote(),
-        ],
-      ),
-    );
-  }
-
-  // -------------------------------------------------------------------
-  // Status / errors
-  // -------------------------------------------------------------------
-
-  Widget _statusCard(int tagCount) {
-    switch (_ble.readiness) {
-      case BleReadiness.ready:
-        final message =
-            _ble.lastError ??
-            (_ble.isScanning
-                ? (tagCount == 0
-                      ? 'Keep Bluetooth on and walk around slowly.'
-                      : '$tagCount pet tag${tagCount == 1 ? '' : 's'} in range.')
-                : 'Scanning is paused.');
-        return _banner(
-          icon: Icons.bluetooth,
-          title: _ble.isScanning
-              ? 'Scanning for nearby pet tags...'
-              : 'Not scanning',
-          message: message,
-          actionLabel: _ble.isScanning ? null : 'Start',
-          onAction: () => _ble.startScan(),
-        );
-      case BleReadiness.bluetoothOff:
-        return _banner(
-          icon: Icons.bluetooth_disabled,
-          title: 'Bluetooth is turned off',
-          message: 'Turn Bluetooth on to find pet tags.',
-          actionLabel: 'Turn on',
-          onAction: () => _ble.turnOnBluetooth(),
-          warning: true,
-        );
-      case BleReadiness.permissionDenied:
-        return _banner(
-          icon: Icons.lock_outline,
-          title: 'Bluetooth permission needed',
-          message:
-              'Allow "Nearby devices" and "Location" so BarkBeacon '
-              'can scan for pet tags.',
-          actionLabel: 'Allow',
-          onAction: () => _ble.startScan(),
-          warning: true,
-        );
-      case BleReadiness.permissionPermanentlyDenied:
-        return _banner(
-          icon: Icons.lock_outline,
-          title: 'Permission blocked',
-          message:
-              'Open the app settings and allow "Nearby devices" and '
-              '"Location".',
-          actionLabel: 'Settings',
-          onAction: () => _ble.openAppPermissionSettings(),
-          warning: true,
-        );
-      case BleReadiness.locationOff:
-        return _banner(
-          icon: Icons.location_off,
-          title: 'Location is turned off',
-          message:
-              'Android only reports Bluetooth devices while the '
-              'Location switch is ON.',
-          actionLabel: 'Open',
-          onAction: () => _ble.openLocationSettings(),
-          warning: true,
-        );
-      case BleReadiness.unsupported:
-        return _banner(
-          icon: Icons.error_outline,
-          title: 'Bluetooth LE not supported',
-          message: 'This device cannot scan for Bluetooth Low Energy tags.',
-          warning: true,
-        );
-    }
-  }
-
-  Widget _banner({
-    required IconData icon,
-    required String title,
-    required String message,
-    String? actionLabel,
-    VoidCallback? onAction,
-    bool warning = false,
-  }) {
-    final color = warning ? const Color(0xFFD97706) : primaryBlue;
-    return Container(
-      width: double.infinity,
-      padding: const EdgeInsets.all(15),
-      decoration: BoxDecoration(
-        color: warning ? const Color(0xFFFFF7E6) : lightBlue,
-        borderRadius: BorderRadius.circular(15),
-        border: Border.all(
-          color: warning ? const Color(0xFFF5C26B) : const Color(0xFF8CB4E8),
-        ),
-      ),
-      child: Row(
-        children: [
-          Icon(icon, color: color),
-          const SizedBox(width: 12),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  title,
-                  style: const TextStyle(fontWeight: FontWeight.bold),
-                ),
-                const SizedBox(height: 4),
-                Text(
-                  message,
-                  style: const TextStyle(fontSize: 12, color: Colors.black54),
-                ),
-              ],
-            ),
-          ),
-          if (actionLabel != null)
-            TextButton(onPressed: onAction, child: Text(actionLabel)),
-        ],
-      ),
-    );
-  }
-
-  Widget _usePhoneAsTagCard() {
-    return InkWell(
-      borderRadius: BorderRadius.circular(15),
-      onTap: () => Navigator.push(
-        context,
-        MaterialPageRoute(builder: (_) => const PetTagScreen()),
-      ),
-      child: Container(
-        width: double.infinity,
-        padding: const EdgeInsets.all(14),
-        decoration: BoxDecoration(
-          borderRadius: BorderRadius.circular(15),
-          border: Border.all(color: const Color(0xFF8CB4E8)),
-        ),
-        child: const Row(
-          children: [
-            Icon(Icons.pets, color: primaryBlue),
-            SizedBox(width: 12),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    'Use this phone as a pet tag',
-                    style: TextStyle(fontWeight: FontWeight.bold),
-                  ),
-                  SizedBox(height: 3),
-                  Text(
-                    'Testing: broadcast a BarkBeacon tag from a second '
-                    'Android phone.',
-                    style: TextStyle(fontSize: 12, color: Colors.black54),
-                  ),
-                ],
-              ),
-            ),
-            Icon(Icons.chevron_right),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _emptyTags() {
-    return Container(
-      padding: const EdgeInsets.all(18),
-      decoration: BoxDecoration(
-        color: Colors.grey.shade50,
-        borderRadius: BorderRadius.circular(15),
-        border: Border.all(color: Colors.grey.shade300),
-      ),
-      child: const Text(
-        'No BarkBeacon tags found yet.\n\n'
-        'On a second Android phone open Scanner > "Use this phone as a pet '
-        'tag" and press Start broadcasting.',
-        style: TextStyle(color: Colors.black54),
-      ),
-    );
-  }
-
-  // -------------------------------------------------------------------
-  // Cards
-  // -------------------------------------------------------------------
-
-  Widget _tagCard(BuildContext context, BeaconSighting tag) {
-    final lost = _ble.isLost(tag);
-    final level = tag.proximity;
-    final color = lost ? Colors.grey : level.color;
-    final tagName = BarkTagProtocol.displayName(tag.tagId!);
-
-    return Card(
-      elevation: 0,
-      margin: const EdgeInsets.only(bottom: 10),
-      shape: RoundedRectangleBorder(
-        side: BorderSide(
-          color: lost ? Colors.grey.shade300 : color,
-          width: 1.4,
-        ),
-        borderRadius: BorderRadius.circular(18),
-      ),
-      child: ListTile(
-        contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
-        leading: CircleAvatar(
-          backgroundColor: color.withValues(alpha: 0.15),
-          child: Icon(Icons.pets, color: color),
-        ),
-        title: Text(
-          tag.title,
-          style: const TextStyle(fontWeight: FontWeight.bold),
-        ),
-        subtitle: Text(
-          lost
-              ? '$tagName  -  signal lost'
-              : '$tagName\n'
-                    '${tag.smoothedRssi.toStringAsFixed(0)} dBm  -  '
-                    '~${tag.distanceMeters.toStringAsFixed(1)} m',
-        ),
-        isThreeLine: !lost,
-        trailing: Column(
-          mainAxisAlignment: MainAxisAlignment.center,
-          crossAxisAlignment: CrossAxisAlignment.end,
-          children: [
-            _signalBars(lost ? 0 : level.bars, color),
-            const SizedBox(height: 4),
-            Text(
-              lost ? 'LOST' : level.label.toUpperCase(),
-              style: TextStyle(
-                color: color,
-                fontWeight: FontWeight.bold,
-                fontSize: 12,
-              ),
-            ),
-          ],
-        ),
-        onTap: () => Navigator.push(
-          context,
-          MaterialPageRoute(
-            builder: (_) => RadarScreen(petName: tag.petName, tagId: tag.tagId),
-          ),
-        ),
-      ),
-    );
-  }
-
-  Widget _otherCard(BeaconSighting d) {
-    return Card(
-      elevation: 0,
-      margin: const EdgeInsets.only(bottom: 8),
-      shape: RoundedRectangleBorder(
-        side: BorderSide(color: Colors.grey.shade300),
-        borderRadius: BorderRadius.circular(14),
-      ),
-      child: ListTile(
-        dense: true,
-        leading: const Icon(Icons.bluetooth, color: Colors.blueGrey),
-        title: Text(d.displayName),
-        subtitle: Text(d.remoteId, style: const TextStyle(fontSize: 11)),
-        trailing: Text(
-          '${d.smoothedRssi.toStringAsFixed(0)} dBm',
-          style: const TextStyle(fontWeight: FontWeight.w600),
-        ),
-      ),
-    );
-  }
-
-  Widget _signalBars(int active, Color color) {
-    return Row(
-      mainAxisSize: MainAxisSize.min,
-      crossAxisAlignment: CrossAxisAlignment.end,
-      children: List.generate(3, (i) {
-        return Container(
-          width: 5,
-          height: 8.0 + i * 5,
-          margin: const EdgeInsets.only(left: 2),
-          decoration: BoxDecoration(
-            color: i < active ? color : Colors.grey.shade300,
-            borderRadius: BorderRadius.circular(2),
-          ),
-        );
-      }),
-    );
-  }
-}
-
-/// Animated icon: pulses while the scanner is running.
-class _ScanIcon extends StatefulWidget {
-  const _ScanIcon({required this.active});
-
-  final bool active;
-
-  @override
-  State<_ScanIcon> createState() => _ScanIconState();
-}
-
-class _ScanIconState extends State<_ScanIcon>
-    with SingleTickerProviderStateMixin {
-  late final AnimationController _controller = AnimationController(
-    vsync: this,
-    duration: const Duration(milliseconds: 1600),
-  )..repeat();
-
-  @override
-  void dispose() {
-    _controller.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return SizedBox(
-      width: 130,
-      height: 130,
-      child: AnimatedBuilder(
-        animation: _controller,
+      body: ListenableBuilder(
+        listenable: _service,
         builder: (context, _) {
-          final t = widget.active ? _controller.value : 0.0;
-          return Stack(
-            alignment: Alignment.center,
+          final tags = _service.tags;
+          final others = _service.otherDevices;
+
+          return ListView(
+            padding: const EdgeInsets.fromLTRB(20, 8, 20, 24),
             children: [
-              if (widget.active)
-                Container(
-                  width: 90 + 40 * t,
-                  height: 90 + 40 * t,
-                  decoration: BoxDecoration(
-                    shape: BoxShape.circle,
-                    border: Border.all(
-                      color: BluetoothScannerScreen.primaryBlue.withValues(
-                        alpha: 0.5 * (1 - t),
+              _statusCard(context),
+              const SizedBox(height: 12),
+              OutlinedButton.icon(
+                onPressed: () => Navigator.push(
+                  context,
+                  MaterialPageRoute(builder: (_) => const TagModeScreen()),
+                ),
+                icon: const Icon(Icons.sensors),
+                label: const Text('Use this phone as a pet tag'),
+              ),
+              const SizedBox(height: 18),
+              SectionHeader(
+                'Pet tags nearby (${tags.length})',
+                trailing: _service.scanning
+                    ? const SizedBox(
+                        width: 16,
+                        height: 16,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : null,
+              ),
+              if (tags.isEmpty)
+                _emptyTags(context)
+              else
+                ...tags.map(
+                  (device) => _TagTile(
+                    key: ValueKey(device.key),
+                    device: device,
+                    levelColor: _levelColor(context, device.level),
+                    onTap: (info) => _openRadarFor(device, info),
+                  ),
+                ),
+              const SizedBox(height: 14),
+              if (others.isNotEmpty || _service.unnamedCount > 0)
+                AppCard(
+                  padding: EdgeInsets.zero,
+                  child: Theme(
+                    data: Theme.of(context).copyWith(dividerColor: Colors.transparent),
+                    child: ExpansionTile(
+                      leading: const Icon(Icons.bluetooth),
+                      title: Text(
+                        'Other Bluetooth devices (${others.length})',
+                        style: const TextStyle(fontWeight: FontWeight.w800),
                       ),
-                      width: 3,
+                      subtitle: const Text(
+                        'Not pet tags',
+                        style: TextStyle(fontSize: 12),
+                      ),
+                      children: [
+                        ...others.map(
+                          (d) => ListTile(
+                            dense: true,
+                            leading: const Icon(Icons.bluetooth, size: 20),
+                            title: Text(d.name),
+                            subtitle: Text('${d.rssi} dBm'),
+                            trailing: SignalBars(
+                              level: signalBars(d.smoothedRssi),
+                              color: Theme.of(context).colorScheme.primary,
+                            ),
+                          ),
+                        ),
+                        if (_service.unnamedCount > 0)
+                          Padding(
+                            padding: const EdgeInsets.fromLTRB(16, 0, 16, 14),
+                            child: Align(
+                              alignment: Alignment.centerLeft,
+                              child: Text(
+                                '+ ${_service.unnamedCount} unnamed device(s) hidden',
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  color: Theme.of(context).colorScheme.onSurfaceVariant,
+                                ),
+                              ),
+                            ),
+                          ),
+                      ],
                     ),
                   ),
                 ),
-              Container(
-                width: 100,
-                height: 100,
-                decoration: BoxDecoration(
-                  shape: BoxShape.circle,
-                  color: Colors.grey.shade100,
-                  border: Border.all(color: Colors.black45),
-                ),
-                child: Icon(
-                  widget.active
-                      ? Icons.bluetooth_searching
-                      : Icons.bluetooth_disabled,
-                  size: 52,
-                  color: BluetoothScannerScreen.primaryBlue,
-                ),
-              ),
             ],
           );
         },
       ),
     );
   }
-}
 
-class _TagLimitNote extends StatelessWidget {
-  const _TagLimitNote();
+  Widget _statusCard(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final palette = BarkPalette.of(context);
+    final readiness = _service.readiness;
 
-  @override
-  Widget build(BuildContext context) {
-    return const Text(
-      'Bluetooth can only find a pet that wears a BarkBeacon-compatible '
-      'broadcasting tag. A phone cannot identify a pet just from nearby '
-      'Bluetooth devices.',
-      textAlign: TextAlign.center,
-      style: TextStyle(fontSize: 11, color: Colors.black45),
+    if (readiness != BleReadiness.ready) {
+      return AppCard(
+        borderColor: palette.warning,
+        child: Column(
+          children: [
+            Icon(Icons.bluetooth_disabled, size: 44, color: palette.warning),
+            const SizedBox(height: 10),
+            Text(
+              readiness.title,
+              style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w900),
+            ),
+            const SizedBox(height: 6),
+            Text(
+              readiness.message,
+              textAlign: TextAlign.center,
+              style: TextStyle(color: scheme.onSurfaceVariant, height: 1.4),
+            ),
+            const SizedBox(height: 12),
+            Wrap(
+              spacing: 10,
+              alignment: WrapAlignment.center,
+              children: [
+                if (readiness == BleReadiness.permissionBlocked)
+                  FilledButton(
+                    onPressed: BlePermissions.openAppSettingsPage,
+                    child: const Text('Open app settings'),
+                  ),
+                if (readiness == BleReadiness.locationServiceOff)
+                  FilledButton(
+                    onPressed: BlePermissions.openLocationSettingsPage,
+                    child: const Text('Open location settings'),
+                  ),
+                if (readiness != BleReadiness.unsupported)
+                  OutlinedButton(
+                    onPressed: _service.retry,
+                    child: Text(
+                      readiness == BleReadiness.bluetoothOff
+                          ? 'Turn on Bluetooth'
+                          : 'Try again',
+                    ),
+                  ),
+              ],
+            ),
+          ],
+        ),
+      );
+    }
+
+    return AppCard(
+      child: Row(
+        children: [
+          PulseRings(
+            color: scheme.primary,
+            size: 84,
+            active: _service.scanning,
+            child: Container(
+              width: 46,
+              height: 46,
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                color: scheme.primary,
+              ),
+              child: Icon(Icons.bluetooth_searching, color: scheme.onPrimary),
+            ),
+          ),
+          const SizedBox(width: 14),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  _service.scanning
+                      ? 'Scanning for nearby pet tags...'
+                      : 'Starting scanner...',
+                  style: const TextStyle(fontWeight: FontWeight.w900, fontSize: 15),
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  'Keep Bluetooth on. Move around slowly — signal strength '
+                  'updates every second.',
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    height: 1.35,
+                    color: scheme.onSurfaceVariant,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _emptyTags(BuildContext context) {
+    if (_service.readiness != BleReadiness.ready) return const SizedBox.shrink();
+    return EmptyState(
+      icon: Icons.pets,
+      title: 'No pet tags found yet',
+      message: 'Make sure the tag is switched on and within about 10 m. '
+          'To test with a second Android phone, open Tag Mode there and tap '
+          'Start broadcasting.',
     );
   }
 }
 
-class _ScannerBottomBar extends StatelessWidget {
-  const _ScannerBottomBar();
+/// One pet tag row. Looks up the pet that owns the tag id (once).
+class _TagTile extends StatefulWidget {
+  const _TagTile({
+    super.key,
+    required this.device,
+    required this.levelColor,
+    required this.onTap,
+  });
+
+  final BleDevice device;
+  final Color levelColor;
+  final void Function(TagInfo? info) onTap;
+
+  @override
+  State<_TagTile> createState() => _TagTileState();
+}
+
+class _TagTileState extends State<_TagTile> {
+  TagInfo? _info;
+
+  @override
+  void initState() {
+    super.initState();
+    final tagId = widget.device.tagId;
+    if (tagId != null) {
+      _info = TagDirectory.instance.cached(tagId);
+      TagDirectory.instance.resolve(tagId).then((info) {
+        if (mounted) setState(() => _info = info);
+      });
+    }
+  }
+
+  String _trendText(SignalTrend trend) {
+    switch (trend) {
+      case SignalTrend.warmer:
+        return 'Getting warmer';
+      case SignalTrend.colder:
+        return 'Getting colder';
+      case SignalTrend.steady:
+        return 'Steady';
+    }
+  }
+
+  IconData _trendIcon(SignalTrend trend) {
+    switch (trend) {
+      case SignalTrend.warmer:
+        return Icons.trending_up;
+      case SignalTrend.colder:
+        return Icons.trending_down;
+      case SignalTrend.steady:
+        return Icons.trending_flat;
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
-    return BottomNavigationBar(
-      currentIndex: 2,
-      type: BottomNavigationBarType.fixed,
-      selectedItemColor: const Color(0xFF4169E1),
-      unselectedItemColor: Colors.blueGrey,
-      items: const [
-        BottomNavigationBarItem(icon: Icon(Icons.home), label: 'Home'),
-        BottomNavigationBarItem(icon: Icon(Icons.map_outlined), label: 'Map'),
-        BottomNavigationBarItem(
-          icon: Icon(Icons.bluetooth_searching),
-          label: 'Scanner',
+    final device = widget.device;
+    final scheme = Theme.of(context).colorScheme;
+    final palette = BarkPalette.of(context);
+    final now = DateTime.now();
+    final gone = device.isOutOfRange(now);
+    final pet = _info?.pet;
+    final isLost = _info?.isLost ?? false;
+
+    final title = pet?.name ?? device.displayName;
+    final distance = device.distanceMeters < 10
+        ? device.distanceMeters.toStringAsFixed(1)
+        : device.distanceMeters.round().toString();
+
+    return Opacity(
+      opacity: gone ? 0.5 : 1,
+      child: AppCard(
+        margin: const EdgeInsets.only(bottom: 10),
+        onTap: () => widget.onTap(_info),
+        child: Row(
+          children: [
+            pet != null
+                ? PetAvatar(photoBase64: pet.photoBase64, size: 52)
+                : CircleAvatar(
+                    radius: 26,
+                    backgroundColor: scheme.primary.withValues(alpha: 0.12),
+                    child: Icon(Icons.bluetooth, color: scheme.primary),
+                  ),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Flexible(
+                        child: Text(
+                          title,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            fontWeight: FontWeight.w900,
+                            fontSize: 16,
+                          ),
+                        ),
+                      ),
+                      if (isLost) ...[
+                        const SizedBox(width: 6),
+                        StatusPill(
+                          label: 'LOST',
+                          color: palette.danger,
+                          filled: true,
+                        ),
+                      ],
+                      if (device.simulated) ...[
+                        const SizedBox(width: 6),
+                        const StatusPill(
+                          label: 'SIM',
+                          color: AppColors.accentAmber,
+                        ),
+                      ],
+                    ],
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    pet != null
+                        ? 'Tag ${device.tagId} • ${pet.breed.isEmpty ? 'Registered pet' : pet.breed}'
+                        : device.tagId != null
+                            ? 'Tag ${device.tagId} • not registered'
+                            : 'Compatible beacon',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(fontSize: 12, color: scheme.onSurfaceVariant),
+                  ),
+                  const SizedBox(height: 8),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 6,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    children: [
+                      if (gone)
+                        StatusPill(
+                          label: 'Out of range',
+                          color: scheme.outline,
+                          icon: Icons.signal_wifi_off,
+                        )
+                      else
+                        StatusPill(
+                          label: device.level.label,
+                          color: widget.levelColor,
+                          icon: Icons.near_me,
+                          filled: true,
+                        ),
+                      Text(
+                        '${device.rssi} dBm • ≈ $distance m',
+                        style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+                      ),
+                    ],
+                  ),
+                  if (!gone) ...[
+                    const SizedBox(height: 6),
+                    Row(
+                      children: [
+                        Icon(_trendIcon(device.trend), size: 15, color: scheme.onSurfaceVariant),
+                        const SizedBox(width: 4),
+                        Text(
+                          _trendText(device.trend),
+                          style: TextStyle(fontSize: 11.5, color: scheme.onSurfaceVariant),
+                        ),
+                      ],
+                    ),
+                  ],
+                ],
+              ),
+            ),
+            Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.end,
+              children: [
+                SignalBars(
+                  level: gone ? 0 : signalBars(device.smoothedRssi),
+                  color: widget.levelColor,
+                ),
+                const SizedBox(height: 8),
+                Icon(Icons.radar, color: scheme.primary),
+              ],
+            ),
+          ],
         ),
-        BottomNavigationBarItem(icon: Icon(Icons.person), label: 'Profile'),
-      ],
-      onTap: (index) {
-        switch (index) {
-          case 0:
-            Navigator.pushAndRemoveUntil(
-              context,
-              MaterialPageRoute(builder: (_) => const HomeScreen()),
-              (route) => false,
-            );
-            break;
-          case 1:
-            Navigator.pushReplacement(
-              context,
-              MaterialPageRoute(builder: (_) => const MapScreen()),
-            );
-            break;
-          case 2:
-            break; // already on the scanner
-          case 3:
-            Navigator.pushReplacement(
-              context,
-              MaterialPageRoute(builder: (_) => const ProfileScreen()),
-            );
-            break;
-        }
-      },
+      ),
     );
   }
 }

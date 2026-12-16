@@ -2,16 +2,12 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-	<key>NSLocationWhenInUseUsageDescription</key>
-	<string>BarkBeacon uses your location and compass to guide you to a nearby pet.</string>
-	<key>NSBluetoothAlwaysUsageDescription</key>
-	<string>BarkBeacon uses Bluetooth to find nearby pet tags.</string>
 	<key>CADisableMinimumFrameDurationOnPhone</key>
 	<true/>
 	<key>CFBundleDevelopmentRegion</key>
 	<string>$(DEVELOPMENT_LANGUAGE)</string>
 	<key>CFBundleDisplayName</key>
-	<string>Barkbeacon</string>
+	<string>BarkBeacon</string>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
 	<key>CFBundleIdentifier</key>
@@ -51,6 +47,14 @@
 			</array>
 		</dict>
 	</dict>
+	<key>NSBluetoothAlwaysUsageDescription</key>
+	<string>BarkBeacon uses Bluetooth to find nearby pet tags.</string>
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>BarkBeacon uses your location to show lost pets near you.</string>
+	<key>NSCameraUsageDescription</key>
+	<string>BarkBeacon uses the camera to take a photo of your pet.</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>BarkBeacon uses your photos to choose a picture of your pet.</string>
 	<key>UIApplicationSupportsIndirectInputEvents</key>
 	<true/>
 	<key>UILaunchStoryboardName</key>

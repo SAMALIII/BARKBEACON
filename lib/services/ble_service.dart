@@ -1,342 +1,393 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:io' show Platform;
+import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter_blue_plus/flutter_blue_plus.dart';
-import 'package:geolocator/geolocator.dart';
-import 'package:permission_handler/permission_handler.dart';
 
-import 'ble_advertiser.dart';
-import 'ble_models.dart';
+import '../core/constants.dart';
+import '../core/proximity.dart';
+import 'app_prefs.dart';
+import 'ble_permissions.dart';
 
-/// Why scanning can (not) start - drives the helpful banners in the UI.
-enum BleReadiness {
-  ready,
-  unsupported,
-  bluetoothOff,
-  permissionDenied,
-  permissionPermanentlyDenied,
-  locationOff,
+/// One Bluetooth device (or pet tag) seen while scanning.
+class BleDevice {
+  BleDevice({
+    required this.key,
+    required this.remoteId,
+    required DateTime now,
+  })  : firstSeen = now,
+        lastSeen = now;
+
+  /// `tag:<tagId>` for BarkBeacon tags, otherwise the Bluetooth address.
+  final String key;
+  final String remoteId;
+
+  String name = '';
+  String? tagId;
+
+  /// Custom name broadcast by the tag (Tag Mode), if any.
+  String? tagName;
+  bool isTag = false;
+  bool simulated = false;
+
+  int rssi = -100;
+  double smoothedRssi = -100;
+  double distanceMeters = 100;
+  ProximityLevel level = ProximityLevel.far;
+
+  DateTime firstSeen;
+  DateTime lastSeen;
+
+  final RssiSmoother _smoother = RssiSmoother();
+  final TrendTracker _trendTracker = TrendTracker();
+
+  SignalTrend get trend => _trendTracker.trend;
+
+  bool isOutOfRange(DateTime now) =>
+      now.difference(lastSeen) > BleConstants.outOfRangeAfter;
+
+  String get displayName {
+    if (isTag && tagName != null && tagName!.isNotEmpty) return tagName!;
+    if (isTag && tagId != null) return 'BarkTag $tagId';
+    if (name.isNotEmpty) return name;
+    return 'Unknown device';
+  }
+
+  void ingest({
+    required int newRssi,
+    required DateTime now,
+    required int txPowerAt1m,
+  }) {
+    rssi = newRssi;
+    smoothedRssi = _smoother.update(newRssi);
+    distanceMeters = estimateDistanceMeters(
+      smoothedRssi,
+      txPowerAt1m: txPowerAt1m,
+    );
+    level = classifyProximity(distanceMeters, previous: level);
+    _trendTracker.add(smoothedRssi, now);
+    lastSeen = now;
+  }
+
+  /// Recompute distance after the calibration value changed.
+  void recompute(int txPowerAt1m) {
+    distanceMeters = estimateDistanceMeters(
+      smoothedRssi,
+      txPowerAt1m: txPowerAt1m,
+    );
+    level = classifyProximity(distanceMeters, previous: level);
+  }
 }
 
-/// Real Bluetooth Low Energy scanner (project requirements #1-#6).
-///
-/// * Scans continuously for BLE advertisements.
-/// * Recognises BarkBeacon pet tags from their service UUID.
-/// * Reads RSSI, smooths it and turns it into Near / Medium / Far.
-/// * Handles permissions and Bluetooth-off scenarios.
-///
-/// Several screens can use the scanner at the same time: each calls
-/// [acquire] when it appears and [release] when it goes away. Scanning only
-/// runs while at least one screen needs it.
-class BleService extends ChangeNotifier {
-  BleService._();
-  static final BleService instance = BleService._();
+/// Shared BLE scanner. Screens call [acquire] when they become visible and
+/// [release] when they are hidden; scanning only runs while somebody needs it.
+class BleScanService extends ChangeNotifier {
+  BleScanService._();
+  static final BleScanService instance = BleScanService._();
 
-  /// A device that has not been heard for this long is treated as lost.
-  static const Duration lostTimeout = Duration(seconds: 8);
+  final Map<String, BleDevice> _devices = {};
 
-  final Map<String, BeaconSighting> _sightings = {};
-
-  StreamSubscription<List<ScanResult>>? _scanSub;
+  StreamSubscription<List<ScanResult>>? _resultsSub;
   StreamSubscription<BluetoothAdapterState>? _adapterSub;
   Timer? _tick;
+  Timer? _simTimer;
 
   int _users = 0;
-  bool _scanning = false;
   bool _starting = false;
-  bool _showAllDevices = false;
-  String? _lastError;
-  BleReadiness _readiness = BleReadiness.ready;
-  BluetoothAdapterState _adapterState = BluetoothAdapterState.unknown;
 
-  bool get isScanning => _scanning;
-  String? get lastError => _lastError;
-  BleReadiness get readiness => _readiness;
-  bool get showAllDevices => _showAllDevices;
+  BleReadiness readiness = BleReadiness.ready;
+  bool scanning = false;
 
-  set showAllDevices(bool value) {
-    _showAllDevices = value;
-    notifyListeners();
+  int txPowerAt1m = BleConstants.defaultTxPowerAt1m;
+
+  // --- simulation (for emulators / QA without a second phone) ---------------
+  bool simulationEnabled = false;
+  double simulatedRssi = -70;
+  static const String simulatedTagId = 'SIM001';
+
+  // ---------------------------------------------------------------------------
+  // Device lists
+  // ---------------------------------------------------------------------------
+
+  List<BleDevice> get tags {
+    final list = _devices.values.where((d) => d.isTag).toList()
+      ..sort((a, b) {
+        final aGone = a.isOutOfRange(DateTime.now());
+        final bGone = b.isOutOfRange(DateTime.now());
+        if (aGone != bGone) return aGone ? 1 : -1;
+        return b.smoothedRssi.compareTo(a.smoothedRssi);
+      });
+    return list;
   }
 
-  /// BarkBeacon tags, strongest signal first.
-  List<BeaconSighting> get barkTags {
-    final list = _sightings.values.where((s) => s.isBarkTag).toList()
+  List<BleDevice> get otherDevices {
+    final list = _devices.values
+        .where((d) => !d.isTag && d.name.isNotEmpty)
+        .toList()
       ..sort((a, b) => b.smoothedRssi.compareTo(a.smoothedRssi));
     return list;
   }
 
-  /// Every other BLE device (for testing / evidence screenshots).
-  List<BeaconSighting> get otherDevices {
-    final list = _sightings.values.where((s) => !s.isBarkTag).toList()
-      ..sort((a, b) => b.smoothedRssi.compareTo(a.smoothedRssi));
-    return list;
+  int get unnamedCount =>
+      _devices.values.where((d) => !d.isTag && d.name.isEmpty).length;
+
+  BleDevice? deviceByKey(String? key) => key == null ? null : _devices[key];
+
+  BleDevice? deviceForTagId(String? tagId) {
+    if (tagId == null) return null;
+    return _devices['tag:$tagId'];
   }
 
-  BeaconSighting? sightingFor(String tagId) => _sightings[tagId.toLowerCase()];
+  BleDevice? get strongestTag {
+    final now = DateTime.now();
+    BleDevice? best;
+    for (final d in _devices.values) {
+      if (!d.isTag || d.isOutOfRange(now)) continue;
+      if (best == null || d.smoothedRssi > best.smoothedRssi) best = d;
+    }
+    return best;
+  }
 
-  // ---------------------------------------------------------------------
-  // Reference counting
-  // ---------------------------------------------------------------------
+  // ---------------------------------------------------------------------------
+  // Lifecycle
+  // ---------------------------------------------------------------------------
 
   Future<void> acquire() async {
     _users++;
     if (_users == 1) {
-      _listenToAdapter();
-      _tick = Timer.periodic(const Duration(seconds: 1), (_) => _onTick());
+      await _start();
     }
-    await startScan();
   }
 
-  Future<void> release() async {
-    if (_users > 0) _users--;
+  void release() {
+    if (_users == 0) return;
+    _users--;
     if (_users == 0) {
-      await stopScan();
-      await _adapterSub?.cancel();
-      _adapterSub = null;
-      _tick?.cancel();
-      _tick = null;
+      _stop();
     }
   }
 
-  // ---------------------------------------------------------------------
-  // Permissions / adapter state
-  // ---------------------------------------------------------------------
-
-  /// Checks (and optionally requests) everything scanning needs.
-  Future<BleReadiness> checkReadiness({bool request = true}) async {
-    try {
-      if (!await FlutterBluePlus.isSupported) {
-        return _setReadiness(BleReadiness.unsupported);
-      }
-
-      // Android 12+ (API 31): "Nearby devices" permissions + location.
-      // Android 11 and below: only location (Bluetooth permissions are
-      // granted at install time). iOS: the Bluetooth permission.
-      final sdk = await BleAdvertiser.instance.androidSdkInt();
-      final needed = <Permission>[
-        if (Platform.isAndroid && sdk >= 31) ...[
-          Permission.bluetoothScan,
-          Permission.bluetoothConnect,
-        ],
-        if (Platform.isAndroid) Permission.locationWhenInUse,
-        if (Platform.isIOS) Permission.bluetooth,
-      ];
-
-      var statuses = <Permission, PermissionStatus>{};
-      for (final p in needed) {
-        statuses[p] = await p.status;
-      }
-
-      final missing = statuses.values.any((s) => !s.isGranted && !s.isLimited);
-      if (missing && request) {
-        statuses = await needed.request();
-      }
-
-      if (statuses.values.any((s) => s.isPermanentlyDenied)) {
-        return _setReadiness(BleReadiness.permissionPermanentlyDenied);
-      }
-      if (statuses.values.any((s) => !s.isGranted && !s.isLimited)) {
-        return _setReadiness(BleReadiness.permissionDenied);
-      }
-
-      _adapterState = FlutterBluePlus.adapterStateNow;
-      if (_adapterState != BluetoothAdapterState.on) {
-        // adapterStateNow can still be "unknown" for a moment after start-up.
-        final state = await FlutterBluePlus.adapterState
-            .where((s) => s != BluetoothAdapterState.unknown)
-            .first
-            .timeout(
-              const Duration(seconds: 2),
-              onTimeout: () => BluetoothAdapterState.unknown,
-            );
-        _adapterState = state;
-      }
-      if (_adapterState == BluetoothAdapterState.unavailable) {
-        return _setReadiness(BleReadiness.unsupported);
-      }
-      if (_adapterState != BluetoothAdapterState.on) {
-        return _setReadiness(BleReadiness.bluetoothOff);
-      }
-
-      // Android needs the location switch ON for BLE scan results.
-      if (Platform.isAndroid && !await Geolocator.isLocationServiceEnabled()) {
-        return _setReadiness(BleReadiness.locationOff);
-      }
-
-      return _setReadiness(BleReadiness.ready);
-    } catch (e) {
-      _lastError = e.toString();
-      return _setReadiness(BleReadiness.bluetoothOff);
-    }
+  /// Re-check permissions / Bluetooth and start scanning again.
+  Future<void> retry() async {
+    if (_users == 0) return;
+    await _start();
   }
 
-  BleReadiness _setReadiness(BleReadiness value) {
-    _readiness = value;
-    notifyListeners();
-    return value;
-  }
-
-  void _listenToAdapter() {
-    _adapterSub ??= FlutterBluePlus.adapterState.listen((state) async {
-      _adapterState = state;
-      if (_users == 0) return;
-
-      if (state == BluetoothAdapterState.on) {
-        if (!_scanning) await startScan();
-      } else if (state == BluetoothAdapterState.off) {
-        _scanning = false;
-        _sightings.clear();
-        _setReadiness(BleReadiness.bluetoothOff);
-      }
-    });
-  }
-
-  /// Asks Android to switch Bluetooth on (shows the system dialog).
-  Future<void> turnOnBluetooth() async {
-    try {
-      await FlutterBluePlus.turnOn();
-    } catch (e) {
-      _lastError = 'Could not switch Bluetooth on: $e';
-      notifyListeners();
-    }
-  }
-
-  Future<void> openLocationSettings() => Geolocator.openLocationSettings();
-
-  Future<void> openAppPermissionSettings() => openAppSettings();
-
-  // ---------------------------------------------------------------------
-  // Scanning
-  // ---------------------------------------------------------------------
-
-  Future<void> startScan() async {
-    if (_scanning || _starting) return;
+  Future<void> _start() async {
+    if (_starting) return;
     _starting = true;
-    _lastError = null;
-
     try {
-      final ready = await checkReadiness();
-      if (ready != BleReadiness.ready) return;
+      final stored = await AppPrefs.txPower();
+      if (stored != null) txPowerAt1m = stored;
 
-      await _scanSub?.cancel();
-      _scanSub = FlutterBluePlus.scanResults.listen(
-        _onResults,
-        onError: (Object e) {
-          _lastError = e.toString();
+      _tick ??= Timer.periodic(const Duration(milliseconds: 400), (_) => _onTick());
+      _syncSimulationTimer();
+
+      readiness = await BlePermissions.checkForScanning();
+      notifyListeners();
+      if (readiness != BleReadiness.ready) {
+        scanning = false;
+        return;
+      }
+
+      _adapterSub ??= FlutterBluePlus.adapterState.listen((state) {
+        if (_users == 0) return;
+        if (state == BluetoothAdapterState.on) {
+          if (!scanning) _beginScan();
+        } else if (state == BluetoothAdapterState.off) {
+          scanning = false;
+          readiness = BleReadiness.bluetoothOff;
           notifyListeners();
-        },
-      );
+        }
+      });
 
-      await FlutterBluePlus.startScan(
-        // No timeout: keep scanning until the screen is closed.
-        androidScanMode: AndroidScanMode.lowLatency,
-        androidUsesFineLocation: true,
-        continuousUpdates: true,
-        continuousDivisor: 1,
-      );
-      _scanning = true;
-    } catch (e) {
-      _scanning = false;
-      _lastError = 'Scan failed: $e';
+      await _beginScan();
     } finally {
       _starting = false;
     }
-    notifyListeners();
   }
 
-  Future<void> stopScan() async {
+  Future<void> _beginScan() async {
     try {
-      await FlutterBluePlus.stopScan();
-    } catch (_) {}
-    await _scanSub?.cancel();
-    _scanSub = null;
-    _scanning = false;
+      await _resultsSub?.cancel();
+      _resultsSub = FlutterBluePlus.scanResults.listen(
+        _onResults,
+        onError: (Object e) => debugPrint('BLE scan stream error: $e'),
+      );
+
+      await FlutterBluePlus.startScan(
+        continuousUpdates: true,
+        oneByOne: true,
+        androidScanMode: AndroidScanMode.lowLatency,
+        androidUsesFineLocation: true,
+      );
+      scanning = true;
+      readiness = BleReadiness.ready;
+    } catch (e) {
+      debugPrint('Could not start BLE scan: $e');
+      scanning = false;
+    }
     notifyListeners();
   }
 
-  /// Clears the list and starts over (pull-to-refresh / "Rescan").
-  Future<void> rescan() async {
-    _sightings.clear();
-    notifyListeners();
-    await stopScan();
-    await startScan();
+  void _stop() {
+    _tick?.cancel();
+    _tick = null;
+    _simTimer?.cancel();
+    _simTimer = null;
+    _resultsSub?.cancel();
+    _resultsSub = null;
+    _adapterSub?.cancel();
+    _adapterSub = null;
+    scanning = false;
+    _devices.clear();
+    try {
+      FlutterBluePlus.stopScan();
+    } catch (_) {}
   }
+
+  // ---------------------------------------------------------------------------
+  // Incoming advertisements
+  // ---------------------------------------------------------------------------
 
   void _onResults(List<ScanResult> results) {
     final now = DateTime.now();
-    var changed = false;
-
     for (final r in results) {
-      final ad = r.advertisementData;
-      final tagId = _tagIdFrom(ad);
-      final remoteId = r.device.remoteId.str;
-      final key = tagId ?? remoteId;
+      // The stream re-emits the last result when listening starts; skip old ones.
+      if (now.difference(r.timeStamp).inSeconds > 2) continue;
 
-      var name = ad.advName.isNotEmpty ? ad.advName : r.device.platformName;
-      if (tagId != null) {
-        name = BarkTagProtocol.displayName(tagId);
-      } else if (name.isEmpty) {
-        name = 'Unknown device';
-      }
+      final adv = r.advertisementData;
+      final name = adv.advName.isNotEmpty ? adv.advName : r.device.platformName;
 
-      final sighting = _sightings.putIfAbsent(
-        key,
-        () => BeaconSighting(
-          key: key,
-          remoteId: remoteId,
-          displayName: name,
-          tagId: tagId,
-          now: now,
-        ),
+      final hasServiceUuid = adv.serviceUuids.any(
+        (g) => g.toString().toLowerCase() == BleConstants.serviceUuid,
       );
+      final nameMatches = name.startsWith(BleConstants.namePrefix);
 
-      // The cumulative result list repeats old entries - only use new ones.
-      if (!r.timeStamp.isAfter(sighting.lastSampleTime)) continue;
-
-      if (tagId != null) {
-        final petName = _petNameFrom(ad);
-        if (petName != null && petName.isNotEmpty) sighting.petName = petName;
+      String? tagId;
+      final manufacturer = adv.manufacturerData[BleConstants.manufacturerId];
+      if (manufacturer != null && manufacturer.isNotEmpty) {
+        final text = String.fromCharCodes(manufacturer);
+        if (RegExp(r'^[A-Z0-9]{3,8}$').hasMatch(text)) tagId = text;
       }
 
-      sighting.addSample(r.rssi, r.timeStamp);
-      changed = true;
-    }
+      String? tagName;
+      final nameBytes = adv.manufacturerData[BleConstants.nameManufacturerId];
+      if (nameBytes != null && nameBytes.isNotEmpty) {
+        tagName = utf8.decode(nameBytes, allowMalformed: true).trim();
+      }
 
-    if (changed) notifyListeners();
+      final isTag = hasServiceUuid || nameMatches;
+      _ingest(
+        tagName: isTag ? tagName : null,
+        remoteId: r.device.remoteId.str,
+        name: name,
+        isTag: isTag,
+        tagId: isTag ? tagId : null,
+        rssi: r.rssi,
+        now: now,
+      );
+    }
   }
 
-  String? _tagIdFrom(AdvertisementData ad) {
-    for (final guid in ad.serviceUuids) {
-      final id = BarkTagProtocol.tagIdFromUuid(guid.toString());
-      if (id != null) return id;
-    }
-    return null;
-  }
-
-  String? _petNameFrom(AdvertisementData ad) {
-    final bytes = ad.manufacturerData[BarkTagProtocol.nameCompanyId];
-    if (bytes == null || bytes.isEmpty) return null;
-    try {
-      return utf8.decode(bytes, allowMalformed: true).trim();
-    } catch (_) {
-      return null;
-    }
+  void _ingest({
+    required String remoteId,
+    required String name,
+    required bool isTag,
+    required String? tagId,
+    String? tagName,
+    required int rssi,
+    required DateTime now,
+    bool simulated = false,
+  }) {
+    final key = (isTag && tagId != null) ? 'tag:$tagId' : remoteId;
+    final device = _devices.putIfAbsent(
+      key,
+      () => BleDevice(key: key, remoteId: remoteId, now: now),
+    );
+    if (name.isNotEmpty) device.name = name;
+    device.isTag = isTag;
+    device.tagId = tagId ?? device.tagId;
+    if (tagName != null && tagName.isNotEmpty) device.tagName = tagName;
+    device.simulated = simulated;
+    device.ingest(newRssi: rssi, now: now, txPowerAt1m: txPowerAt1m);
   }
 
   void _onTick() {
     final now = DateTime.now();
-    _sightings.removeWhere(
-      (_, s) => s.isStale(now, const Duration(seconds: 20)),
-    );
-    for (final s in _sightings.values) {
-      if (!s.isStale(now, lostTimeout)) s.recordHistory();
+    _devices.removeWhere((key, d) {
+      final age = now.difference(d.lastSeen);
+      return d.isTag
+          ? age > BleConstants.forgetAfter
+          : age > const Duration(seconds: 15);
+    });
+    notifyListeners();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Calibration
+  // ---------------------------------------------------------------------------
+
+  /// Use the current smoothed RSSI of [device] as the "1 metre" reference.
+  Future<void> calibrateAtOneMetre(BleDevice device) async {
+    txPowerAt1m = device.smoothedRssi.round().clamp(-100, -30).toInt();
+    await AppPrefs.saveTxPower(txPowerAt1m);
+    for (final d in _devices.values) {
+      d.recompute(txPowerAt1m);
     }
     notifyListeners();
   }
 
-  /// True when a tag has not been heard for [lostTimeout].
-  bool isLost(BeaconSighting s) => s.isStale(DateTime.now(), lostTimeout);
+  Future<void> resetCalibration() async {
+    txPowerAt1m = BleConstants.defaultTxPowerAt1m;
+    await AppPrefs.saveTxPower(txPowerAt1m);
+    for (final d in _devices.values) {
+      d.recompute(txPowerAt1m);
+    }
+    notifyListeners();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Simulation mode
+  // ---------------------------------------------------------------------------
+
+  void setSimulation(bool enabled) {
+    simulationEnabled = enabled;
+    if (!enabled) {
+      _devices.removeWhere((key, d) => d.simulated);
+    }
+    _syncSimulationTimer();
+    notifyListeners();
+  }
+
+  void setSimulatedRssi(double value) {
+    simulatedRssi = value;
+  }
+
+  void _syncSimulationTimer() {
+    _simTimer?.cancel();
+    _simTimer = null;
+    if (!simulationEnabled || _users == 0) return;
+
+    final random = math.Random();
+    _simTimer = Timer.periodic(const Duration(milliseconds: 300), (_) {
+      final noise = (random.nextDouble() - 0.5) * 6; // +-3 dB
+      _ingest(
+        remoteId: 'SIMULATED',
+        name: '${BleConstants.namePrefix}_SIM',
+        isTag: true,
+        tagId: simulatedTagId,
+        rssi: (simulatedRssi + noise).round(),
+        now: DateTime.now(),
+        simulated: true,
+      );
+    });
+  }
+
+  @override
+  void dispose() {
+    _stop();
+    super.dispose();
+  }
 }
