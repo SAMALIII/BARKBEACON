@@ -278,6 +278,109 @@ class _MapScreenState extends State<MapScreen> {
       if (mounted) showAppSnack(context, 'No email app found. Owner email: $email');
     }
   }
+    
+
+  
+Future<void> _confirmUpdatePetLocation(
+  BuildContext sheetContext,
+  Map<String, dynamic> pet,
+) async {
+  final petName = (pet['petname'] ?? 'Lost Pet').toString();
+  final reportId = pet['id']?.toString();
+
+  if (reportId == null || reportId.isEmpty) {
+    showAppSnack(context, 'Could not find this pet report.');
+    return;
+  }
+
+  final confirmed = await showDialog<bool>(
+    context: sheetContext,
+    builder: (dialogContext) => AlertDialog(
+      title: const Text('Update last-known location?'),
+      content: Text(
+        'Use your phone\'s current GPS location as $petName\'s '
+        'new last-known location? Only do this if you have spotted the pet there.',
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(dialogContext, false),
+          child: const Text('Cancel'),
+        ),
+        TextButton(
+          onPressed: () => Navigator.pop(dialogContext, true),
+          child: const Text('Continue'),
+        ),
+      ],
+    ),
+  );
+
+
+if (confirmed != true || !mounted) return;
+
+try {
+  final serviceEnabled =
+      await Geolocator.isLocationServiceEnabled();
+
+  if (!mounted) return;
+
+  if (!serviceEnabled) {
+    showAppSnack(context, 'Please enable your phone location.');
+    return;
+  }
+
+  var permission = await Geolocator.checkPermission();
+
+  if (!mounted) return;
+
+  if (permission == LocationPermission.denied) {
+    permission = await Geolocator.requestPermission();
+
+    if (!mounted) return;
+  }
+
+  if (permission == LocationPermission.denied ||
+      permission == LocationPermission.deniedForever) {
+    showAppSnack(context, 'Location permission is required.');
+    return;
+  }
+
+  final position = await Geolocator.getCurrentPosition(
+    locationSettings: const LocationSettings(
+      accuracy: LocationAccuracy.high,
+      timeLimit: Duration(seconds: 15),
+    ),
+  );
+
+  if (!mounted) return;
+
+
+    await _petService.updateLostPetLocation(
+      reportId: reportId,
+      latitude: position.latitude,
+      longitude: position.longitude,
+    );
+
+    if (!mounted) return;
+
+    setState(() => _loadingLostPets = true);
+    await _loadLostPetLocations();
+
+    if (!mounted) return;
+
+    if (sheetContext.mounted) {
+      Navigator.pop(sheetContext);
+    }
+
+    showAppSnack(context, '$petName\'s location updated successfully!');
+  } catch (e) {
+    debugPrint('Error updating pet location: $e');
+
+    if (mounted) {
+      showAppSnack(context, 'Could not update the pet location. Try again.');
+    }
+  }
+}
+
 
   Future<void> _confirmMarkAsFound(
     BuildContext sheetContext,
@@ -443,6 +546,16 @@ class _MapScreenState extends State<MapScreen> {
                       ],
                     ),
                   ),
+                SizedBox(
+                  height: 48,
+                  child: OutlinedButton.icon(
+                    onPressed: () =>
+                        _confirmUpdatePetLocation(sheetContext, pet),
+                    icon: const Icon(Icons.my_location),
+                    label: const Text('Update Last Known Location'),
+                  ),
+                ),
+                const SizedBox(height: 10),
                 const SizedBox(height: 8),
                 SizedBox(
                   height: 50,

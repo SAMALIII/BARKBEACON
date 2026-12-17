@@ -163,17 +163,28 @@ class PetService {
     await petCollection.doc(petId).delete();
   }
 
-  Future<String> _uniqueTagId() async {
-    for (var i = 0; i < 5; i++) {
-      final candidate = generateTagId();
-      final clash = await petCollection
-          .where('tagId', isEqualTo: candidate)
-          .limit(1)
-          .get();
-      if (clash.docs.isEmpty) return candidate;
+
+Future<String> _uniqueTagId() async {
+  const maxAttempts = 20;
+
+  for (var i = 0; i < maxAttempts; i++) {
+    final candidate = generateTagId(length: 6);
+
+    final clash = await petCollection
+        .where('tagId', isEqualTo: candidate)
+        .limit(1)
+        .get();
+
+    if (clash.docs.isEmpty) {
+      return candidate;
     }
-    return generateTagId(length: 6);
   }
+
+  throw StateError(
+    'Could not generate a unique Bluetooth tag ID. Please try again.',
+  );
+}
+
 
   // ---------------------------------------------------------------------------
   // Lost-pet reports
@@ -282,6 +293,28 @@ class PetService {
     });
   }
 
+  
+  /// Updates the latest known location of an existing lost-pet report.
+  Future<void> updateLostPetLocation({
+    required String reportId,
+    required double latitude,
+    required double longitude,
+  }) async {
+    if (latitude < -90 || latitude > 90) {
+      throw ArgumentError('Invalid latitude.');
+    }
+
+    if (longitude < -180 || longitude > 180) {
+      throw ArgumentError('Invalid longitude.');
+    }
+
+    await petCollection.doc(reportId).update({
+      'latitude': latitude,
+      'longitude': longitude,
+      'locationUpdatedAt': FieldValue.serverTimestamp(),
+      'updatedAt': FieldValue.serverTimestamp(),
+    });
+  }
   // Mark an existing report as found; retain its history in Firebase.
   Future<void> markLostPetAsFound(String reportId) async {
     await petCollection.doc(reportId).update({
@@ -291,6 +324,7 @@ class PetService {
       'updatedAt': FieldValue.serverTimestamp(),
     });
   }
+
 
   static int _millis(dynamic value) {
     if (value == null) return 0;
