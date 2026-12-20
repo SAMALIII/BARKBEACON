@@ -66,3 +66,47 @@ Nehaara - Frontend Dev
 Onela - Backend Dev / Firebase /Maps Integration
 
 Ismail - Maps Integration / Bluetooth (research stage)
+
+
+ <MILESTONE 3>
+
+Milestone 3 focuses on implementing Bluetooth-based proximity detection and radar functionality to help users identify nearby lost pets and understand their approximate direction.
+
+Main Development Areas
+
+- Bluetooth Low Energy (BLE) integration for nearby device detection.
+  
+- Bluetooth scanning and advertising functionality.
+
+  
+- Proximity detection between BarkBeacon devices.
+
+  
+- Distance estimation using Bluetooth signal information.
+
+  
+- Radar interface for displaying nearby pet tags.
+
+  
+- Compass and smartphone sensor integration for directional guidance.
+
+  
+- Bluetooth permissions and device compatibility handling.
+
+  
+- Integration of proximity functionality with the existing application.
+
+Main Objective
+
+To enhance BarkBeacon with proximity-based detection, allowing users to identify nearby pet tags and receive directional guidance through the radar interface.
+
+Team Responsibilities
+
+Pethmi – Project Management, System Integration & Backend Integration
+
+Nehaara – UI/UX, Frontend Development & Quality Assurance
+
+Onela – GPS, Location & Firebase Integration
+
+Ismail – Bluetooth Low Energy, Proximity Detection & Sensor Integration
+
