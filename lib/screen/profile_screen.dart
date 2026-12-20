@@ -230,7 +230,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
   @override
   Widget build(BuildContext context) {
     final palette = BarkPalette.of(context);
-    final isDark = Theme.of(context).brightness == Brightness.dark;
+    
 
     return Scaffold(
       appBar: AppBar(
@@ -815,7 +815,7 @@ class _PetCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final palette = BarkPalette.of(context);
-    final scheme = Theme.of(context).colorScheme;
+    
 
     return AppCard(
       margin: const EdgeInsets.only(bottom: 14),

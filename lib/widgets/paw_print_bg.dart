@@ -27,7 +27,7 @@ class PawBackground extends StatelessWidget {
       children: [
         IgnorePointer(
           child: CustomPaint(
-            painter: PawPatternPainter(color: color.withOpacity(opacity)),
+            painter: PawPatternPainter(color: color.withValues(alpha: opacity)),
           ),
         ),
         child,
