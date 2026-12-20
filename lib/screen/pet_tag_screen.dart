@@ -4,7 +4,6 @@ import 'package:flutter/services.dart';
 import '../app_colors.dart';
 import '../services/ble_advertiser.dart';
 import '../services/ble_models.dart';
-import '../services/ble_service.dart';
 
 /// "Use this phone as a pet tag".
 ///
@@ -154,30 +153,24 @@ class _PetTagScreenState extends State<PetTagScreen>
     }
   }
 
-  Future<void> _askToEnableBluetooth() async {
-    final enable = await showDialog<bool>(
-      context: context,
-      builder: (dialogContext) => AlertDialog(
-        title: const Text('Turn on Bluetooth?'),
-        content: const Text(
-          'Bluetooth must be on so this phone can act as a pet tag.',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(dialogContext, false),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(dialogContext, true),
-            child: const Text('Turn on'),
-          ),
-        ],
+ Future<void> _askToEnableBluetooth() async {
+  await showDialog<void>(
+    context: context,
+    builder: (dialogContext) => AlertDialog(
+      title: const Text('Turn on Bluetooth?'),
+      content: const Text(
+        'Please turn on Bluetooth from your phone settings, '
+        'then try broadcasting again.',
       ),
-    );
-    if (enable == true) {
-      await BleService.instance.turnOnBluetooth();
-    }
-  }
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(dialogContext),
+          child: const Text('OK'),
+        ),
+      ],
+    ),
+  );
+}
 
   @override
   Widget build(BuildContext context) {

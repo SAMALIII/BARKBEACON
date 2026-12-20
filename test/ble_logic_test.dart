@@ -1,5 +1,5 @@
 import 'package:barkbeacon/services/ble_models.dart';
-import 'package:barkbeacon/services/compass_service.dart';
+import 'package:barkbeacon/core/angle_utils.dart';
 import 'package:barkbeacon/services/direction_finder.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -79,24 +79,37 @@ void main() {
     });
   });
 
-  group('Compass maths', () {
-    test('normalize wraps angles', () {
-      expect(CompassService.normalize(-10), 350);
-      expect(CompassService.normalize(370), 10);
-    });
+ group('Compass maths', () {
+  test('normalize wraps angles', () {
+    expect(AngleUtils.normalize360(-10), 350);
+    expect(AngleUtils.normalize360(370), 10);
+  });
 
-    test('shortest difference crosses north correctly', () {
-      expect(CompassService.shortestDiff(10, 350), 20);
-      expect(CompassService.shortestDiff(350, 10), -20);
-    });
+test('shortest difference crosses north correctly', () {
+  expect(AngleUtils.shortestDelta(10, 350), -20);
+  expect(AngleUtils.shortestDelta(350, 10), 20);
+});
+
+  test('cardinal names', () {
+    expect(AngleUtils.cardinal(0), 'N');
+    expect(AngleUtils.cardinal(92), 'E');
+    expect(AngleUtils.cardinal(181), 'S');
+    expect(AngleUtils.cardinal(359), 'N');
+  });
+});
+
+   test('shortest difference crosses north correctly', () {
+  expect(AngleUtils.shortestDelta(10, 350), -20);
+  expect(AngleUtils.shortestDelta(350, 10), 20);
+});
 
     test('cardinal names', () {
-      expect(CompassService.cardinal(0), 'N');
-      expect(CompassService.cardinal(92), 'E');
-      expect(CompassService.cardinal(181), 'S');
-      expect(CompassService.cardinal(359), 'N');
+      expect(AngleUtils.cardinal(0), 'N');
+      expect(AngleUtils.cardinal(92), 'E');
+      expect(AngleUtils.cardinal(181), 'S');
+      expect(AngleUtils.cardinal(359), 'N');
     });
-  });
+  
 
   group('DirectionFinder', () {
     test('needs a sweep before it gives a direction', () {
@@ -121,3 +134,4 @@ void main() {
     });
   });
 }
+

@@ -1,74 +1,149 @@
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+
+import '../models/pet.dart';
+import '../services/app_nav.dart';
+import '../services/app_prefs.dart';
 import '../services/pet_service.dart';
+import '../theme/theme_controller.dart';
+import '../widgets/app_widgets.dart';
+import '../app_colors.dart';
+import 'pet_form_screen.dart';
+import 'report_lost_screen.dart';
+import 'tag_mode_screen.dart';
 
 class ProfileScreen extends StatefulWidget {
-  const ProfileScreen({super.key});
+  const ProfileScreen({super.key, this.active = true});
+
+  final bool active;
 
   @override
   State<ProfileScreen> createState() => _ProfileScreenState();
 }
 
 class _ProfileScreenState extends State<ProfileScreen> {
-  // Existing colors (still used by inputs and bottom nav)
-  static const Color primaryBlue = Color(0xFF4169E1);
-  static const Color lightBlue = Color(0xFFEAF4FF);
-
-  // New palette
-  static const Color navy = Color(0xFF142B52);
-  static const Color electricBlue = Color(0xFF2563EB);
-  static const Color softBackground = Color(0xFFE8F0FF);
-  static const Color amber = Color(0xFFF59E0B);
-
   final PetService _petService = PetService();
-  final _formKey = GlobalKey<FormState>();
 
-  final TextEditingController _petNameController =
-      TextEditingController();
-  final TextEditingController _breedController =
-      TextEditingController();
-  final TextEditingController _descriptionController =
-      TextEditingController();
-
-  List<Map<String, dynamic>> _pets = [];
-
-  String? _editingPetId;
+  List<Pet> _pets = [];
   bool _isLoading = true;
-  bool _isSaving = false;
-  bool _isAddingPet = false;
+  String? _loadError;
+
+  String _myName = '';
+  String _myEmail = '';
 
   @override
   void initState() {
     super.initState();
+    _loadOwner();
     _loadPets();
   }
 
-  Future<void> _loadPets() async {
+  @override
+  void didUpdateWidget(covariant ProfileScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.active && !oldWidget.active) {
+      _loadPets(showSpinner: false);
+    }
+  }
+
+  Future<void> _loadOwner() async {
+    final name = await AppPrefs.ownerName() ?? '';
+    final email = await AppPrefs.ownerEmail() ?? '';
+
+    if (!mounted) return;
+
+    setState(() {
+      _myName = name;
+      _myEmail = email;
+    });
+  }
+
+  Future<void> _editOwner() async {
+    final nameController = TextEditingController(text: _myName);
+    final emailController = TextEditingController(text: _myEmail);
+
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) {
+        return AlertDialog(
+          title: const Text('Edit my profile'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              TextField(
+                controller: nameController,
+                textCapitalization: TextCapitalization.words,
+                decoration: const InputDecoration(
+                  labelText: 'Your name',
+                  prefixIcon: Icon(Icons.person_outline),
+                ),
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                controller: emailController,
+                keyboardType: TextInputType.emailAddress,
+                decoration: const InputDecoration(
+                  labelText: 'Email',
+                  prefixIcon: Icon(Icons.email_outlined),
+                ),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext, false),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(dialogContext, true),
+              child: const Text('Save changes'),
+            ),
+          ],
+        );
+      },
+    );
+
+    final name = nameController.text.trim();
+    final email = emailController.text.trim();
+
+    nameController.dispose();
+    emailController.dispose();
+
+    if (ok == true) {
+      await AppPrefs.saveOwner(name, email);
+      await _loadOwner();
+    }
+  }
+
+  Future<void> _loadPets({bool showSpinner = true}) async {
+    if (showSpinner && mounted) {
+      setState(() => _isLoading = true);
+    }
+
     try {
-      final pets = await _petService.getPetProfiles();
+      final maps = await _petService.getPetProfiles();
       final oldProfile = await _petService.getPetProfile();
 
+      // Include the original single-profile document if it exists.
       if (oldProfile != null &&
           oldProfile['petname'] != null &&
-          !pets.any((pet) => pet['id'] == 'my_pet_profile')) {
-        pets.insert(0, {
-          'id': 'my_pet_profile',
-          ...oldProfile,
-        });
+          !maps.any((pet) => pet['id'] == 'my_pet_profile')) {
+        maps.insert(0, {'id': 'my_pet_profile', ...oldProfile});
       }
 
       if (!mounted) return;
 
       setState(() {
-        _pets = pets;
-        _isAddingPet = pets.isEmpty;
+        _pets = maps.map(Pet.fromMap).toList();
+        _loadError = null;
       });
     } catch (e) {
       if (!mounted) return;
 
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Could not load pets: $e')),
-      );
+      setState(() {
+        _loadError = 'Could not load pets. Check your connection.';
+      });
     } finally {
       if (mounted) {
         setState(() => _isLoading = false);
@@ -76,467 +151,351 @@ class _ProfileScreenState extends State<ProfileScreen> {
     }
   }
 
-  void _startAddingPet() {
-    _petNameController.clear();
-    _breedController.clear();
-    _descriptionController.clear();
-    _formKey.currentState?.reset();
+  Future<void> _openForm([Pet? pet]) async {
+    final saved = await Navigator.push<bool>(
+      context,
+      MaterialPageRoute(
+        builder: (_) => PetFormScreen(pet: pet),
+      ),
+    );
 
-    setState(() {
-      _editingPetId = null;
-      _isAddingPet = true;
-    });
+    if (saved == true) {
+      await _loadPets(showSpinner: false);
+    }
   }
 
-  void _startEditingPet(Map<String, dynamic> pet) {
-    _petNameController.text = pet['petname']?.toString() ?? '';
-    _breedController.text = pet['breed']?.toString() ?? '';
-    _descriptionController.text =
-        pet['description']?.toString() ?? '';
+  Future<void> _deletePet(Pet pet) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) {
+        return AlertDialog(
+          title: Text('Remove ${pet.name}?'),
+          content: const Text(
+            'This deletes the pet profile and its tag ID. '
+            'Existing lost reports are not affected.',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext, false),
+              child: const Text('Cancel'),
+            ),
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext, true),
+              child: Text(
+                'Remove',
+                style: TextStyle(
+                  color: BarkPalette.of(context).danger,
+                ),
+              ),
+            ),
+          ],
+        );
+      },
+    );
 
-    setState(() {
-      _editingPetId = pet['id']?.toString();
-      _isAddingPet = true;
-    });
-  }
-
-  String? _validatePetName(String? value) {
-    final name = value?.trim() ?? '';
-
-    if (name.isEmpty) {
-      return 'Please enter your pet name.';
-    }
-
-    if (name.length < 2 || name.length > 30) {
-      return 'Name must be 2–30 characters.';
-    }
-
-    if (!RegExp(r"^[a-zA-Z][a-zA-Z .'-]*$").hasMatch(name)) {
-      return 'Use letters and common name characters only.';
-    }
-
-    return null;
-  }
-
-  String? _validateBreed(String? value) {
-    final breed = value?.trim() ?? '';
-
-    if (breed.isEmpty) {
-      return 'Please enter your pet breed.';
-    }
-
-    if (breed.length < 2 || breed.length > 40) {
-      return 'Breed must be 2–40 characters.';
-    }
-
-    if (!RegExp(r"^[a-zA-Z][a-zA-Z .'-]*$").hasMatch(breed)) {
-      return 'Breed must contain letters only.';
-    }
-
-    return null;
-  }
-
-  String? _validateDescription(String? value) {
-    final description = value?.trim() ?? '';
-
-    if (description.isEmpty) {
-      return 'Please enter a description.';
-    }
-
-    if (description.length < 5 || description.length > 200) {
-      return 'Description must be 5–200 characters.';
-    }
-
-    return null;
-  }
-
-  Future<void> _savePet() async {
-    if (_isSaving) return;
-
-    FocusScope.of(context).unfocus();
-
-    if (!(_formKey.currentState?.validate() ?? false)) {
-      return;
-    }
-
-    final name = _petNameController.text.trim();
-    final breed = _breedController.text.trim();
-    final description = _descriptionController.text.trim();
-
-    setState(() {
-      _isSaving = true;
-    });
+    if (confirmed != true) return;
 
     try {
-      if (_editingPetId == 'my_pet_profile') {
-        await _petService.savePetProfile(
-          petName: name,
-          breed: breed,
-          description: description,
-        );
-      } else if (_editingPetId != null) {
-        await _petService.updatePetProfile(
-          petId: _editingPetId!,
-          petName: name,
-          breed: breed,
-          description: description,
-        );
-      } else {
-        await _petService.addPetProfile(
-          petName: name,
-          breed: breed,
-          description: description,
-        );
-      }
+      await _petService.deletePetProfile(pet.id);
 
       if (!mounted) return;
 
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('Pet profile saved successfully!'),
-        ),
-      );
-
-      setState(() {
-        _isAddingPet = false;
-        _editingPetId = null;
-        _isLoading = true;
-      });
-
-      await _loadPets();
-    } catch (e) {
-      if (!mounted) return;
-
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Unable to save pet: $e')),
-      );
-    } finally {
+      showAppSnack(context, '${pet.name} removed.');
+      await _loadPets(showSpinner: false);
+    } catch (_) {
       if (mounted) {
-        setState(() {
-          _isSaving = false;
-        });
+        showAppSnack(context, 'Could not remove the pet. Try again.');
       }
     }
   }
 
-  @override
-  void dispose() {
-    _petNameController.dispose();
-    _breedController.dispose();
-    _descriptionController.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return Scaffold(
-      backgroundColor: Colors.white,
-      appBar: AppBar(
-        backgroundColor: Colors.white,
-        elevation: 0,
-        centerTitle: true,
-        foregroundColor: Colors.black,
-        title: const Text(
-          'Pet Profile',
-          style: TextStyle(
-            fontWeight: FontWeight.bold,
-            fontSize: 20,
-          ),
-        ),
-      ),
-      body: CustomPaint(
-        painter: _PawPatternPainter(color: navy.withOpacity(0.06)),
-        child: SafeArea(
-        child: _isLoading
-            ? const Center(child: CircularProgressIndicator())
-            : Column(
-                children: [
-                  Expanded(
-                    child: SingleChildScrollView(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 25,
-                        vertical: 15,
-                      ),
-                      child: Column(
-                        children: [
-                          // ---- New avatar ----
-                          Container(
-                            width: 130,
-                            height: 130,
-                            padding: const EdgeInsets.all(32),
-                            decoration: BoxDecoration(
-                              shape: BoxShape.circle,
-                              color: softBackground,
-                              border: Border.all(
-                                color: electricBlue,
-                                width: 3,
-                              ),
-                              boxShadow: [
-                                BoxShadow(
-                                  color: electricBlue.withOpacity(0.18),
-                                  blurRadius: 16,
-                                  offset: const Offset(0, 6),
-                                ),
-                              ],
-                            ),
-                            child: CustomPaint(
-                              painter: _PawPainter(color: navy),
-                            ),
-                          ),
-                          const SizedBox(height: 20),
-
-                          if (_isAddingPet) ...[
-                            Form(
-                              key: _formKey,
-                              child: Column(
-                                children: [
-                                  _fieldTitle('Pet Name'),
-                                  TextFormField(
-                                    controller: _petNameController,
-                                    validator: _validatePetName,
-                                    maxLength: 30,
-                                    textCapitalization:
-                                        TextCapitalization.words,
-                                    decoration:
-                                        _inputDecoration('e.g. Milo'),
-                                  ),
-                                  const SizedBox(height: 18),
-
-                                  _fieldTitle('Breed'),
-                                  TextFormField(
-                                    controller: _breedController,
-                                    validator: _validateBreed,
-                                    maxLength: 40,
-                                    textCapitalization:
-                                        TextCapitalization.words,
-                                    decoration: _inputDecoration(
-                                      'e.g. Golden Retriever',
-                                    ),
-                                  ),
-                                  const SizedBox(height: 18),
-
-                                  _fieldTitle('Description'),
-                                  TextFormField(
-                                    controller: _descriptionController,
-                                    validator: _validateDescription,
-                                    maxLength: 200,
-                                    maxLines: 3,
-                                    textCapitalization:
-                                        TextCapitalization.sentences,
-                                    decoration: _inputDecoration(
-                                      'e.g. Friendly, 3 years old...',
-                                    ),
-                                  ),
-                                  const SizedBox(height: 25),
-
-                                  SizedBox(
-                                    width: double.infinity,
-                                    height: 50,
-                                    child: ElevatedButton(
-                                      onPressed:
-                                          _isSaving ? null : _savePet,
-                                      style: _buttonStyle(),
-                                      child: _isSaving
-                                          ? const SizedBox(
-                                              width: 22,
-                                              height: 22,
-                                              child:
-                                                  CircularProgressIndicator(
-                                                strokeWidth: 2,
-                                                color: Colors.white,
-                                              ),
-                                            )
-                                          : const Text('Save Pet'),
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-
-                            if (_pets.isNotEmpty)
-                              TextButton(
-                                onPressed: _isSaving
-                                    ? null
-                                    : () {
-                                        FocusScope.of(context).unfocus();
-                                        _formKey.currentState?.reset();
-
-                                        setState(() {
-                                          _isAddingPet = false;
-                                          _editingPetId = null;
-                                        });
-                                      },
-                                child: const Text('Cancel'),
-                              ),
-                          ] else ...[
-                            const Align(
-                              alignment: Alignment.centerLeft,
-                              child: Text(
-                                'My Registered Pets',
-                                style: TextStyle(
-                                  fontSize: 18,
-                                  fontWeight: FontWeight.bold,
-                                ),
-                              ),
-                            ),
-                            const SizedBox(height: 12),
-
-                            // ---- New pet tiles + add tile ----
-                            ..._pets.map(_petTile),
-                            _addPetTile(),
-                          ],
-                        ],
-                      ),
-                    ),
-                  ),
-
-                  BottomNavigationBar(
-                    currentIndex: 3,
-                    type: BottomNavigationBarType.fixed,
-                    backgroundColor: Colors.white,
-                    selectedItemColor: primaryBlue,
-                    unselectedItemColor: Colors.blueGrey,
-                    selectedFontSize: 11,
-                    unselectedFontSize: 11,
-                    items: const [
-                      BottomNavigationBarItem(
-                        icon: Icon(Icons.home),
-                        label: 'Home',
-                      ),
-                      BottomNavigationBarItem(
-                        icon: Icon(Icons.map_outlined),
-                        label: 'Map',
-                      ),
-                      BottomNavigationBarItem(
-                        icon: Icon(Icons.bluetooth_searching),
-                        label: 'Scanner',
-                      ),
-                      BottomNavigationBarItem(
-                        icon: Icon(Icons.person),
-                        label: 'Profile',
-                      ),
-                    ],
-                    onTap: (index) {
-                      if (index == 0) {
-                        Navigator.pop(context);
-                      }
-                    },
-                  ),
-                ],
-              ),
-      ),
+  Future<void> _reportLost(Pet pet) async {
+    await Navigator.push<bool>(
+      context,
+      MaterialPageRoute(
+        builder: (_) => ReportLostScreen(initialPetId: pet.id),
       ),
     );
   }
 
-  // ---------------------------------------------------------------------------
-  // Pet tile
-  // ---------------------------------------------------------------------------
-  Widget _petTile(Map<String, dynamic> pet) {
-    final name = pet['petname']?.toString().trim() ?? '';
-    final breed = pet['breed']?.toString().trim() ?? '';
-    final description = pet['description']?.toString().trim() ?? '';
+  void _openTagMode(Pet pet) {
+    Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (_) => TagModeScreen(initialPet: pet),
+      ),
+    );
+  }
 
-    return Container(
-      margin: const EdgeInsets.only(bottom: 14),
-      decoration: BoxDecoration(
-        color: Colors.white,
-        borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: softBackground, width: 1.5),
-        boxShadow: [
-          BoxShadow(
-            color: navy.withOpacity(0.08),
-            blurRadius: 14,
-            offset: const Offset(0, 5),
+  @override
+  Widget build(BuildContext context) {
+    final palette = BarkPalette.of(context);
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+
+    return Scaffold(
+      appBar: AppBar(
+        centerTitle: false,
+        title: const Text(
+          'My Profile',
+          style: TextStyle(
+            fontWeight: FontWeight.w900,
+            fontSize: 22,
           ),
+        ),
+        actions: [
+          IconButton(
+            tooltip: 'Edit my profile',
+            onPressed: _editOwner,
+            icon: const Icon(Icons.edit_outlined),
+          ),
+          const SizedBox(width: 6),
         ],
       ),
-      child: Padding(
-        padding: const EdgeInsets.all(16),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
+      body: RefreshIndicator(
+        onRefresh: () => _loadPets(showSpinner: false),
+        child: ListView(
+          padding: const EdgeInsets.fromLTRB(18, 10, 18, 30),
+          physics: const AlwaysScrollableScrollPhysics(),
           children: [
+            // Owner profile header
+            _buildOwnerHeader(palette),
+
+            const SizedBox(height: 26),
+
+            // Quick actions
+            _buildSectionTitle(
+              'Quick actions',
+              'Your BarkBeacon shortcuts',
+            ),
+
+            const SizedBox(height: 13),
+
+            _buildQuickActions(palette),
+
+            const SizedBox(height: 27),
+
+            // Registered pets
             Row(
               children: [
-                Container(
-                  width: 48,
-                  height: 48,
-                  decoration: const BoxDecoration(
-                    shape: BoxShape.circle,
-                    color: softBackground,
-                  ),
-                  child: const Icon(
-                    Icons.pets,
-                    color: electricBlue,
-                    size: 24,
+                Expanded(
+                  child: _buildSectionTitle(
+                    'My registered pets',
+                    '${_pets.length} pet${_pets.length == 1 ? '' : 's'} added',
                   ),
                 ),
-                const SizedBox(width: 14),
-                Expanded(
-                  child: Column(
+                FilledButton.icon(
+                  onPressed: () => _openForm(),
+                  icon: const Icon(Icons.add, size: 19),
+                  label: const Text('Add pet'),
+                  style: FilledButton.styleFrom(
+                    backgroundColor: palette.primary,
+                    foregroundColor: Colors.white,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 13,
+                      vertical: 11,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+
+            const SizedBox(height: 13),
+
+            if (_isLoading)
+              const Padding(
+                padding: EdgeInsets.symmetric(vertical: 35),
+                child: Center(
+                  child: CircularProgressIndicator(),
+                ),
+              )
+            else if (_loadError != null)
+              EmptyState(
+                icon: Icons.cloud_off_rounded,
+                title: 'Offline',
+                message: _loadError!,
+                actionLabel: 'Try again',
+                onAction: _loadPets,
+              )
+            else if (_pets.isEmpty)
+              EmptyState(
+                icon: Icons.pets,
+                title: 'Register your first pet',
+                message:
+                    'Add your pet details so the BarkBeacon community '
+                    'can help if your pet goes missing.',
+                actionLabel: 'Register a pet',
+                onAction: () => _openForm(),
+              )
+            else
+              ..._pets.map(
+                (pet) => _PetCard(
+                  pet: pet,
+                  onEdit: () => _openForm(pet),
+                  onDelete: () => _deletePet(pet),
+                  onReportLost: () => _reportLost(pet),
+                  onTag: () => _openTagMode(pet),
+                ),
+              ),
+
+            const SizedBox(height: 24),
+
+            // Appearance
+            _buildSectionTitle(
+              'Appearance',
+              'Customise how BarkBeacon looks',
+            ),
+
+            const SizedBox(height: 13),
+
+            AppCard(
+              child: ListenableBuilder(
+                listenable: ThemeController.instance,
+                builder: (context, _) {
+                  return Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Text(
-                        name.isNotEmpty ? name : 'Unnamed Pet',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                          color: navy,
-                          fontSize: 17,
-                          fontWeight: FontWeight.w700,
+                      Row(
+                        children: [
+                          Container(
+                            padding: const EdgeInsets.all(10),
+                            decoration: BoxDecoration(
+                              color: palette.accent.withValues(alpha: 0.14),
+                              borderRadius: BorderRadius.circular(12),
+                            ),
+                            child: Icon(
+                              Icons.palette_outlined,
+                              color: palette.accent,
+                            ),
+                          ),
+                          const SizedBox(width: 12),
+                          const Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  'App theme',
+                                  style: TextStyle(
+                                    fontWeight: FontWeight.w800,
+                                    fontSize: 15,
+                                  ),
+                                ),
+                                SizedBox(height: 3),
+                                Text(
+                                  'Choose your preferred appearance',
+                                  style: TextStyle(fontSize: 12),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ],
+                      ),
+
+                      const SizedBox(height: 17),
+
+                      SizedBox(
+                        width: double.infinity,
+                        child: SegmentedButton<ThemeMode>(
+                          segments: const [
+                            ButtonSegment(
+                              value: ThemeMode.system,
+                              icon: Icon(Icons.brightness_auto),
+                              label: Text('Auto'),
+                            ),
+                            ButtonSegment(
+                              value: ThemeMode.light,
+                              icon: Icon(Icons.light_mode),
+                              label: Text('Light'),
+                            ),
+                            ButtonSegment(
+                              value: ThemeMode.dark,
+                              icon: Icon(Icons.dark_mode),
+                              label: Text('Dark'),
+                            ),
+                          ],
+                          selected: {
+                            ThemeController.instance.mode,
+                          },
+                          onSelectionChanged: (selection) {
+                            ThemeController.instance.setMode(
+                              selection.first,
+                            );
+                          },
                         ),
                       ),
-                      const SizedBox(height: 6),
+                    ],
+                  );
+                },
+              ),
+            ),
+
+            const SizedBox(height: 24),
+
+            // Privacy information
+            _buildSectionTitle(
+              'Privacy & information',
+              'A few things to know',
+            ),
+
+            const SizedBox(height: 13),
+
+            AppCard(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
                       Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 10,
-                          vertical: 4,
-                        ),
+                        padding: const EdgeInsets.all(9),
                         decoration: BoxDecoration(
-                          color: softBackground,
-                          borderRadius: BorderRadius.circular(20),
+                          color: palette.primary.withValues(alpha: 0.12),
+                          borderRadius: BorderRadius.circular(11),
                         ),
+                        child: Icon(
+                          Icons.shield_outlined,
+                          color: palette.primary,
+                        ),
+                      ),
+                      const SizedBox(width: 11),
+                      const Expanded(
                         child: Text(
-                          breed.isNotEmpty ? breed : 'Breed not provided',
-                          style: const TextStyle(
-                            color: electricBlue,
-                            fontSize: 12,
-                            fontWeight: FontWeight.w600,
+                          'Your privacy matters',
+                          style: TextStyle(
+                            fontWeight: FontWeight.w800,
+                            fontSize: 15,
                           ),
                         ),
                       ),
                     ],
                   ),
-                ),
-                IconButton(
-                  tooltip: 'Edit',
-                  onPressed:
-                      _isSaving ? null : () => _startEditingPet(pet),
-                  icon: const Icon(Icons.edit_outlined, color: navy),
-                ),
-              ],
-            ),
-            const SizedBox(height: 14),
-            Divider(height: 1, color: Colors.grey.shade200),
-            const SizedBox(height: 12),
-            const Text(
-              'ABOUT',
-              style: TextStyle(
-                color: amber,
-                fontSize: 11,
-                fontWeight: FontWeight.w700,
-                letterSpacing: 1,
+                  const SizedBox(height: 13),
+                  Text(
+                    'Your name and email are only shown on a lost-pet '
+                    'report and are used for the "Contact owner" button.\n\n'
+                    'Bluetooth distance is an estimate: walls, bodies '
+                    'and phone models can affect the signal.\n\n'
+                    'A phone cannot recognise a pet by itself. It needs '
+                    'a BarkBeacon tag (or a phone in Tag Mode) on the pet.',
+                    style: TextStyle(
+                      fontSize: 12.5,
+                      height: 1.6,
+                      color: palette.muted,
+                    ),
+                  ),
+                ],
               ),
             ),
-            const SizedBox(height: 4),
-            Text(
-              description.isNotEmpty
-                  ? description
-                  : 'No description provided',
-              style: TextStyle(
-                color: Colors.grey.shade700,
-                fontSize: 14,
-                height: 1.4,
+
+            const SizedBox(height: 20),
+
+            Center(
+              child: Text(
+                'BarkBeacon • Helping pets find their way home',
+                textAlign: TextAlign.center,
+                style: TextStyle(
+                  fontSize: 11,
+                  color: palette.muted,
+                  fontWeight: FontWeight.w500,
+                ),
               ),
             ),
           ],
@@ -545,264 +504,593 @@ class _ProfileScreenState extends State<ProfileScreen> {
     );
   }
 
-  // ---------------------------------------------------------------------------
-  // "Add another pet" tile
-  // ---------------------------------------------------------------------------
-  Widget _addPetTile() {
-    final disabled = _isSaving;
+  Widget _buildOwnerHeader(BarkPalette palette) {
+    final displayName = _myName.isEmpty ? 'Pet Owner' : _myName;
 
-    return Opacity(
-      opacity: disabled ? 0.5 : 1,
-      child: CustomPaint(
-        painter: const _DashedBorderPainter(
-          color: electricBlue,
-          radius: 16,
+    final subtitle = _myEmail.isNotEmpty
+        ? _myEmail
+        : _pets.isEmpty
+            ? 'Welcome to BarkBeacon'
+            : '${_pets.length} registered pet'
+                '${_pets.length == 1 ? '' : 's'}';
+
+    return Container(
+      padding: const EdgeInsets.all(21),
+      decoration: BoxDecoration(
+        gradient: LinearGradient(
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+          colors: [
+            palette.heroStart,
+            palette.heroEnd,
+          ],
         ),
-        child: Material(
-          color: softBackground.withOpacity(0.5),
-          borderRadius: BorderRadius.circular(16),
-          child: InkWell(
-            borderRadius: BorderRadius.circular(16),
-            onTap: disabled ? null : _startAddingPet,
-            child: Padding(
-              padding: const EdgeInsets.symmetric(
-                horizontal: 16,
-                vertical: 20,
-              ),
-              child: Row(
-                children: [
-                  Container(
-                    width: 48,
-                    height: 48,
-                    decoration: const BoxDecoration(
-                      shape: BoxShape.circle,
-                      color: electricBlue,
-                    ),
-                    child: const Icon(
-                      Icons.add,
-                      color: Colors.white,
-                      size: 26,
-                    ),
+        borderRadius: BorderRadius.circular(25),
+        boxShadow: [
+          BoxShadow(
+            color: palette.primary.withValues(alpha: 0.18),
+            blurRadius: 18,
+            offset: const Offset(0, 8),
+          ),
+        ],
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Container(
+                width: 66,
+                height: 66,
+                decoration: BoxDecoration(
+                  color: Colors.white.withValues(alpha: 0.17),
+                  shape: BoxShape.circle,
+                  border: Border.all(
+                    color: Colors.white.withValues(alpha: 0.45),
+                    width: 1.5,
                   ),
-                  const SizedBox(width: 14),
-                  const Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          'Add another pet',
-                          style: TextStyle(
-                            color: navy,
-                            fontSize: 16,
-                            fontWeight: FontWeight.w700,
-                          ),
-                        ),
-                        SizedBox(height: 2),
-                        Text(
-                          'Register a new companion',
-                          style: TextStyle(
-                            color: Colors.black54,
-                            fontSize: 13,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                  const Icon(Icons.chevron_right, color: navy),
-                ],
+                ),
+                child: const Icon(
+                  Icons.person_rounded,
+                  color: Colors.white,
+                  size: 34,
+                ),
               ),
+
+              const SizedBox(width: 15),
+
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text(
+                      'WELCOME BACK',
+                      style: TextStyle(
+                        color: Colors.white70,
+                        fontSize: 10,
+                        letterSpacing: 1.6,
+                        fontWeight: FontWeight.w800,
+                      ),
+                    ),
+                    const SizedBox(height: 5),
+                    Text(
+                      displayName,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 21,
+                        fontWeight: FontWeight.w900,
+                      ),
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      subtitle,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        color: Colors.white70,
+                        fontSize: 12,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+
+              IconButton(
+                tooltip: 'Edit profile',
+                onPressed: _editOwner,
+                style: IconButton.styleFrom(
+                  backgroundColor: Colors.white.withValues(alpha: 0.15),
+                ),
+                icon: const Icon(
+                  Icons.edit_outlined,
+                  color: Colors.white,
+                  size: 21,
+                ),
+              ),
+            ],
+          ),
+
+          const SizedBox(height: 22),
+
+          Container(
+            height: 1,
+            color: Colors.white.withValues(alpha: 0.2),
+          ),
+
+          const SizedBox(height: 15),
+
+          Row(
+            children: [
+              const Icon(
+                Icons.pets_rounded,
+                color: Color(0xFFFFEEDB),
+                size: 19,
+              ),
+              const SizedBox(width: 8),
+              const Expanded(
+                child: Text(
+                  'Your pets, all in one place',
+                  style: TextStyle(
+                    color: Colors.white,
+                    fontWeight: FontWeight.w600,
+                    fontSize: 12,
+                  ),
+                ),
+              ),
+              Text(
+                '${_pets.length} registered',
+                style: const TextStyle(
+                  color: Color(0xFFFFEEDB),
+                  fontWeight: FontWeight.w800,
+                  fontSize: 12,
+                ),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildSectionTitle(String title, String subtitle) {
+    final palette = BarkPalette.of(context);
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(
+          title,
+          style: TextStyle(
+            fontSize: 17,
+            fontWeight: FontWeight.w900,
+            color: palette.text,
+          ),
+        ),
+        const SizedBox(height: 3),
+        Text(
+          subtitle,
+          style: TextStyle(
+            fontSize: 11.5,
+            color: palette.muted,
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildQuickActions(BarkPalette palette) {
+    return GridView.count(
+      crossAxisCount: 3,
+      shrinkWrap: true,
+      physics: const NeverScrollableScrollPhysics(),
+      mainAxisSpacing: 11,
+      crossAxisSpacing: 11,
+      childAspectRatio: 1.03,
+      children: [
+        _QuickAction(
+          icon: Icons.home_rounded,
+          label: 'Home',
+          color: palette.primary,
+          onTap: () => AppNav.instance.goTo(AppTab.home),
+        ),
+        _QuickAction(
+          icon: Icons.map_rounded,
+          label: 'Find a Pet',
+          color: palette.danger,
+          onTap: () => AppNav.instance.goTo(AppTab.map),
+        ),
+        _QuickAction(
+          icon: Icons.bluetooth_searching,
+          label: 'Scanner',
+          color: palette.accent,
+          onTap: () => AppNav.instance.goTo(AppTab.scanner),
+        ),
+        _QuickAction(
+          icon: Icons.radar,
+          label: 'Radar',
+          color: palette.success,
+          onTap: () => AppNav.instance.openRadar(),
+        ),
+        _QuickAction(
+          icon: Icons.campaign_rounded,
+          label: 'Report Lost',
+          color: palette.warning,
+          onTap: () => Navigator.push(
+            context,
+            MaterialPageRoute(
+              builder: (_) => const ReportLostScreen(),
             ),
           ),
         ),
-      ),
-    );
-  }
-
-  // ---------------------------------------------------------------------------
-  // Styles
-  // ---------------------------------------------------------------------------
-  ButtonStyle _buttonStyle() {
-    return ElevatedButton.styleFrom(
-      backgroundColor: navy,
-      foregroundColor: Colors.white,
-      disabledBackgroundColor: navy.withOpacity(0.4),
-      disabledForegroundColor: Colors.white70,
-      elevation: 0,
-      textStyle: const TextStyle(
-        fontSize: 15,
-        fontWeight: FontWeight.w600,
-        letterSpacing: 0.3,
-      ),
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(14),
-      ),
-    );
-  }
-
-  Widget _fieldTitle(String title) {
-    return Align(
-      alignment: Alignment.centerLeft,
-      child: Padding(
-        padding: const EdgeInsets.only(left: 4, bottom: 6),
-        child: Text(
-          title,
-          style: const TextStyle(
-            fontWeight: FontWeight.bold,
-            fontSize: 14,
+        _QuickAction(
+          icon: Icons.sensors,
+          label: 'Tag Mode',
+          color: palette.accent,
+          onTap: () => Navigator.push(
+            context,
+            MaterialPageRoute(
+              builder: (_) => const TagModeScreen(),
+            ),
           ),
         ),
-      ),
-    );
-  }
-
-  InputDecoration _inputDecoration(String hint) {
-    return InputDecoration(
-      hintText: hint,
-      hintStyle: TextStyle(
-        color: Colors.grey.shade500,
-        fontSize: 13,
-      ),
-      filled: true,
-      fillColor: Colors.white,
-      contentPadding: const EdgeInsets.symmetric(
-        horizontal: 16,
-        vertical: 14,
-      ),
-      enabledBorder: OutlineInputBorder(
-        borderRadius: BorderRadius.circular(18),
-        borderSide: BorderSide(color: Colors.grey.shade300),
-      ),
-      focusedBorder: OutlineInputBorder(
-        borderRadius: BorderRadius.circular(18),
-        borderSide: const BorderSide(
-          color: primaryBlue,
-          width: 1.5,
-        ),
-      ),
+      ],
     );
   }
 }
 
-// -----------------------------------------------------------------------------
-// Custom painters (outside the State class)
-// -----------------------------------------------------------------------------
-class _PawPainter extends CustomPainter {
+class _QuickAction extends StatelessWidget {
+  const _QuickAction({
+    required this.icon,
+    required this.label,
+    required this.color,
+    required this.onTap,
+  });
+
+  final IconData icon;
+  final String label;
   final Color color;
-  const _PawPainter({required this.color});
+  final VoidCallback onTap;
 
   @override
-  void paint(Canvas canvas, Size size) {
-    final paint = Paint()
-      ..color = color
-      ..style = PaintingStyle.fill
-      ..isAntiAlias = true;
+  Widget build(BuildContext context) {
+    final palette = BarkPalette.of(context);
 
-    final w = size.width;
-    final h = size.height;
-
-    void toe(double cx, double cy, double tw, double th, double angle) {
-      canvas.save();
-      canvas.translate(cx * w, cy * h);
-      canvas.rotate(angle);
-      canvas.drawOval(
-        Rect.fromCenter(
-          center: Offset.zero,
-          width: tw * w,
-          height: th * h,
-        ),
-        paint,
-      );
-      canvas.restore();
-    }
-
-    // Four toes
-    toe(0.14, 0.45, 0.20, 0.30, -0.50);
-    toe(0.36, 0.17, 0.21, 0.32, -0.12);
-    toe(0.64, 0.17, 0.21, 0.32, 0.12);
-    toe(0.86, 0.45, 0.20, 0.30, 0.50);
-
-    // Main pad
-    final pad = Path()
-      ..moveTo(0.50 * w, 0.42 * h)
-      ..cubicTo(0.62 * w, 0.42 * h, 0.70 * w, 0.55 * h, 0.80 * w, 0.66 * h)
-      ..cubicTo(0.90 * w, 0.77 * h, 0.86 * w, 0.92 * h, 0.70 * w, 0.93 * h)
-      ..cubicTo(0.60 * w, 0.94 * h, 0.55 * w, 0.88 * h, 0.50 * w, 0.88 * h)
-      ..cubicTo(0.45 * w, 0.88 * h, 0.40 * w, 0.94 * h, 0.30 * w, 0.93 * h)
-      ..cubicTo(0.14 * w, 0.92 * h, 0.10 * w, 0.77 * h, 0.20 * w, 0.66 * h)
-      ..cubicTo(0.30 * w, 0.55 * h, 0.38 * w, 0.42 * h, 0.50 * w, 0.42 * h)
-      ..close();
-    canvas.drawPath(pad, paint);
+    return AppCard(
+      onTap: onTap,
+      padding: const EdgeInsets.symmetric(
+        vertical: 13,
+        horizontal: 5,
+      ),
+      child: Column(
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: [
+          Container(
+            width: 46,
+            height: 46,
+            decoration: BoxDecoration(
+              color: color.withValues(alpha: 0.13),
+              shape: BoxShape.circle,
+            ),
+            child: Icon(
+              icon,
+              color: color,
+              size: 23,
+            ),
+          ),
+          const SizedBox(height: 9),
+          Text(
+            label,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            textAlign: TextAlign.center,
+            style: TextStyle(
+              fontSize: 11.5,
+              fontWeight: FontWeight.w800,
+              color: palette.text,
+            ),
+          ),
+        ],
+      ),
+    );
   }
-
-  @override
-  bool shouldRepaint(covariant _PawPainter oldDelegate) =>
-      oldDelegate.color != color;
 }
 
-class _DashedBorderPainter extends CustomPainter {
-  final Color color;
-  final double radius;
-  const _DashedBorderPainter({required this.color, required this.radius});
+class _PetCard extends StatelessWidget {
+  const _PetCard({
+    required this.pet,
+    required this.onEdit,
+    required this.onDelete,
+    required this.onReportLost,
+    required this.onTag,
+  });
+
+  final Pet pet;
+  final VoidCallback onEdit;
+  final VoidCallback onDelete;
+  final VoidCallback onReportLost;
+  final VoidCallback onTag;
 
   @override
-  void paint(Canvas canvas, Size size) {
-    final paint = Paint()
-      ..color = color
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = 1.5;
+  Widget build(BuildContext context) {
+    final palette = BarkPalette.of(context);
+    final scheme = Theme.of(context).colorScheme;
 
-    final path = Path()
-      ..addRRect(
-        RRect.fromRectAndRadius(
-          Offset.zero & size,
-          Radius.circular(radius),
-        ),
-      );
+    return AppCard(
+      margin: const EdgeInsets.only(bottom: 14),
+      padding: const EdgeInsets.all(15),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          // Pet identity row
+          Row(
+            children: [
+              PetAvatar(
+                photoBase64: pet.photoBase64,
+                size: 66,
+              ),
 
-    for (final metric in path.computeMetrics()) {
-      double distance = 0;
-      while (distance < metric.length) {
-        canvas.drawPath(metric.extractPath(distance, distance + 6), paint);
-        distance += 10;
-      }
-    }
+              const SizedBox(width: 13),
+
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      pet.name,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontWeight: FontWeight.w900,
+                        fontSize: 17,
+                        color: palette.text,
+                      ),
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      pet.breed.isEmpty
+                          ? 'Breed not provided'
+                          : pet.breed,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: palette.muted,
+                      ),
+                    ),
+                    const SizedBox(height: 7),
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 9,
+                        vertical: 4,
+                      ),
+                      decoration: BoxDecoration(
+                        color: palette.success.withValues(alpha: 0.12),
+                        borderRadius: BorderRadius.circular(20),
+                      ),
+                      child: Text(
+                        'Registered pet',
+                        style: TextStyle(
+                          color: palette.success,
+                          fontSize: 10,
+                          fontWeight: FontWeight.w800,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+
+              PopupMenuButton<String>(
+                tooltip: 'Pet options',
+                onSelected: (value) {
+                  if (value == 'edit') onEdit();
+                  if (value == 'delete') onDelete();
+                },
+                itemBuilder: (context) => const [
+                  PopupMenuItem(
+                    value: 'edit',
+                    child: Row(
+                      children: [
+                        Icon(Icons.edit_outlined, size: 19),
+                        SizedBox(width: 10),
+                        Text('Edit pet'),
+                      ],
+                    ),
+                  ),
+                  PopupMenuItem(
+                    value: 'delete',
+                    child: Row(
+                      children: [
+                        Icon(Icons.delete_outline, size: 19),
+                        SizedBox(width: 10),
+                        Text('Remove pet'),
+                      ],
+                    ),
+                  ),
+                ],
+                child: Padding(
+                  padding: const EdgeInsets.all(7),
+                  child: Icon(
+                    Icons.more_vert,
+                    color: palette.muted,
+                  ),
+                ),
+              ),
+            ],
+          ),
+
+          if (pet.description.isNotEmpty) ...[
+            const SizedBox(height: 14),
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: palette.background,
+                borderRadius: BorderRadius.circular(12),
+              ),
+              child: Text(
+                pet.description,
+                style: TextStyle(
+                  height: 1.4,
+                  fontSize: 12.5,
+                  color: palette.text,
+                ),
+              ),
+            ),
+          ],
+
+          const SizedBox(height: 13),
+
+          // Owner details
+          if (pet.ownerName.isNotEmpty || pet.ownerEmail.isNotEmpty)
+            Row(
+              children: [
+                Icon(
+                  Icons.person_outline,
+                  size: 17,
+                  color: palette.muted,
+                ),
+                const SizedBox(width: 7),
+                Expanded(
+                  child: Text(
+                    [
+                      pet.ownerName,
+                      pet.ownerEmail,
+                    ].where((s) => s.isNotEmpty).join('  •  '),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 11.5,
+                      color: palette.muted,
+                    ),
+                  ),
+                ),
+              ],
+            )
+          else
+            Row(
+              children: [
+                Icon(
+                  Icons.info_outline,
+                  size: 16,
+                  color: palette.warning,
+                ),
+                const SizedBox(width: 6),
+                Expanded(
+                  child: Text(
+                    'Owner details missing — tap Edit to add your name and email.',
+                    style: TextStyle(
+                      fontSize: 11.5,
+                      color: palette.warning,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+
+          const SizedBox(height: 13),
+
+          // Tag ID
+          InkWell(
+            borderRadius: BorderRadius.circular(30),
+            onTap: pet.tagId == null
+                ? null
+                : () {
+                    Clipboard.setData(
+                      ClipboardData(text: pet.tagId!),
+                    );
+                    showAppSnack(context, 'Tag ID copied');
+                  },
+            child: Row(
+              children: [
+                Icon(
+                  Icons.sell_outlined,
+                  size: 17,
+                  color: palette.primary,
+                ),
+                const SizedBox(width: 7),
+                Expanded(
+                  child: Text(
+                    pet.tagId == null
+                        ? 'No tag ID assigned'
+                        : 'Tag ID: ${pet.tagId}',
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w700,
+                      color: palette.primary,
+                    ),
+                  ),
+                ),
+                if (pet.tagId != null)
+                  Icon(
+                    Icons.copy_rounded,
+                    size: 15,
+                    color: palette.muted,
+                  ),
+              ],
+            ),
+          ),
+
+          const SizedBox(height: 15),
+
+          // Pet actions
+          Row(
+            children: [
+              Expanded(
+                child: OutlinedButton.icon(
+                  onPressed: onTag,
+                  icon: const Icon(
+                    Icons.sensors,
+                    size: 17,
+                  ),
+                  label: const Text(
+                    'Tag mode',
+                    maxLines: 1,
+                  ),
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: palette.primary,
+                    side: BorderSide(
+                      color: palette.primary.withValues(alpha: 0.55),
+                    ),
+                    padding: const EdgeInsets.symmetric(vertical: 11),
+                    textStyle: const TextStyle(
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                ),
+              ),
+
+              const SizedBox(width: 9),
+
+              Expanded(
+                child: FilledButton.icon(
+                  onPressed: onReportLost,
+                  icon: const Icon(
+                    Icons.campaign_rounded,
+                    size: 17,
+                  ),
+                  label: const Text(
+                    'Report lost',
+                    maxLines: 1,
+                  ),
+                  style: FilledButton.styleFrom(
+                    backgroundColor: palette.danger,
+                    foregroundColor: Colors.white,
+                    padding: const EdgeInsets.symmetric(vertical: 11),
+                    textStyle: const TextStyle(
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
   }
-
-  @override
-  bool shouldRepaint(covariant _DashedBorderPainter oldDelegate) =>
-      oldDelegate.color != color || oldDelegate.radius != radius;
-}
-
-// Subtle repeating paw-print background
-class _PawPatternPainter extends CustomPainter {
-  final Color color;
-  const _PawPatternPainter({required this.color});
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    const double spacing = 96;
-    const double pawSize = 28;
-    final paw = _PawPainter(color: color);
-
-    int row = 0;
-    for (double y = 24; y < size.height + spacing; y += spacing, row++) {
-      final xShift = row.isEven ? 0.0 : spacing / 2;
-      int col = 0;
-      for (double x = xShift + 20;
-          x < size.width + spacing;
-          x += spacing, col++) {
-        final angle = (((row * 3 + col * 5) % 7) - 3) * 0.18;
-        canvas.save();
-        canvas.translate(x, y);
-        canvas.rotate(angle);
-        canvas.translate(-pawSize / 2, -pawSize / 2);
-        paw.paint(canvas, const Size(pawSize, pawSize));
-        canvas.restore();
-      }
-    }
-  }
-
-  @override
-  bool shouldRepaint(covariant _PawPatternPainter oldDelegate) =>
-      oldDelegate.color != color;
 }

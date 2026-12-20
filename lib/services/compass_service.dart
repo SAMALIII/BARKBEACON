@@ -1,92 +1,62 @@
 import 'dart:async';
 
-import 'package:flutter/foundation.dart';
-import 'package:flutter_compass/flutter_compass.dart';
+import 'package:flutter/services.dart';
 
-/// Live, smoothed compass heading (0-360 degrees, 0 = magnetic north).
-///
-/// The radar uses it to rotate its dial while the phone is turned, exactly
-/// like a compass. Smoothing handles the 359 -> 0 wrap-around correctly.
-class CompassService extends ChangeNotifier {
-  CompassService();
+import '../core/angle_utils.dart';
 
-  StreamSubscription<CompassEvent>? _sub;
-  double? _heading;
-  bool _hasSensor = true;
-  double? _accuracy;
+/// One compass sample.
+class CompassReading {
+  const CompassReading({required this.magneticHeading, required this.accuracy});
 
-  /// Smoothed heading in degrees, or null until the first reading arrives.
-  double? get heading => _heading;
+  /// Degrees clockwise from MAGNETIC north.
+  final double magneticHeading;
 
-  /// False when the phone has no compass / magnetometer.
-  bool get hasSensor => _hasSensor;
+  /// Android sensor accuracy: 0 unreliable, 1 low, 2 medium, 3 high.
+  final int accuracy;
 
-  /// Reported sensor accuracy (degrees) when available.
-  double? get accuracy => _accuracy;
+  bool get needsCalibration => accuracy <= 1;
+}
 
-  void start() {
-    if (_sub != null) return;
+/// Compass heading from the native HeadingSensor (Android).
+class CompassService {
+  CompassService._();
+  static final CompassService instance = CompassService._();
 
-    final stream = FlutterCompass.events;
-    if (stream == null) {
-      _hasSensor = false;
-      notifyListeners();
-      return;
+  static const MethodChannel _method = MethodChannel('barkbeacon/heading');
+  static const EventChannel _events = EventChannel('barkbeacon/heading_stream');
+
+  Future<bool> isAvailable() async {
+    try {
+      return await _method.invokeMethod<bool>('isAvailable') ?? false;
+    } catch (_) {
+      return false;
     }
-
-    _sub = stream.listen(
-      (event) {
-        final raw = event.heading;
-        if (raw == null) return;
-
-        final target = normalize(raw);
-        final current = _heading;
-        if (current == null) {
-          _heading = target;
-        } else {
-          // Low-pass filter along the shortest way round the circle.
-          final diff = shortestDiff(target, current);
-          _heading = normalize(current + diff * 0.25);
-        }
-        _accuracy = event.accuracy;
-        notifyListeners();
-      },
-      onError: (_) {
-        _hasSensor = false;
-        notifyListeners();
-      },
-    );
   }
 
-  void stop() {
-    _sub?.cancel();
-    _sub = null;
+  /// Magnetic declination (degrees, east positive) at a location. Adding it
+  /// to a magnetic heading gives true heading, which matches GPS bearings.
+  Future<double> declination(double lat, double lon, [double alt = 0]) async {
+    try {
+      final value = await _method.invokeMethod<double>('declination', {
+        'lat': lat,
+        'lon': lon,
+        'alt': alt,
+      });
+      return value ?? 0;
+    } catch (_) {
+      return 0;
+    }
   }
 
-  @override
-  void dispose() {
-    stop();
-    super.dispose();
-  }
-
-  /// Wraps any angle into 0 <= a < 360.
-  static double normalize(double degrees) {
-    final v = degrees % 360;
-    return v < 0 ? v + 360 : v;
-  }
-
-  /// Signed shortest difference (-180..180) from [from] to [to].
-  static double shortestDiff(double to, double from) {
-    var d = (to - from) % 360;
-    if (d > 180) d -= 360;
-    if (d < -180) d += 360;
-    return d;
-  }
-
-  /// "N", "NE", "E" ... for a heading.
-  static String cardinal(double degrees) {
-    const names = ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW'];
-    final idx = ((normalize(degrees) + 22.5) ~/ 45) % 8;
-    return names[idx];
+  Stream<CompassReading> get readings {
+    return _events.receiveBroadcastStream().map((event) {
+      final map = Map<dynamic, dynamic>.from(event as Map);
+      final heading = (map['heading'] as num).toDouble();
+      final accuracy = (map['accuracy'] as num?)?.toInt() ?? 0;
+      return CompassReading(
+        magneticHeading: AngleUtils.normalize360(heading),
+        accuracy: accuracy,
+      );
+    });
   }
 }

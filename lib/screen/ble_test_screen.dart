@@ -1,18 +1,16 @@
+
 import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../app_colors.dart';
-import '../services/ble_models.dart';
+import '../core/proximity.dart';
 import '../services/ble_service.dart';
 
-/// Bluetooth testing evidence (deliverable #4).
+/// Bluetooth testing evidence.
 ///
-/// Stand at a MEASURED distance from the pet-tag phone, pick that distance,
-/// and press "Capture". The app records the raw RSSI for 5 seconds and adds
-/// a row to the table (average / min / max, class, estimated distance).
-/// The table can be copied as CSV straight into the report or Excel.
+/// Captures RSSI readings at measured distances and exports the results as CSV.
 class BleTestScreen extends StatefulWidget {
   const BleTestScreen({super.key});
 
@@ -45,7 +43,7 @@ class _TestRow {
 }
 
 class _BleTestScreenState extends State<BleTestScreen> {
-  final BleService _ble = BleService.instance;
+  final BleScanService _ble = BleScanService.instance;
 
   static const List<double> _distances = [0.5, 1, 2, 3, 5, 8, 10, 15];
   static const int _captureSeconds = 5;
@@ -70,8 +68,8 @@ class _BleTestScreenState extends State<BleTestScreen> {
     super.dispose();
   }
 
-  BeaconSighting? get _target {
-    final tags = _ble.barkTags;
+  BleDevice? get _target {
+    final tags = _ble.tags;
     return tags.isEmpty ? null : tags.first;
   }
 
@@ -89,12 +87,15 @@ class _BleTestScreenState extends State<BleTestScreen> {
     });
 
     var ticks = 0;
+
     _timer = Timer.periodic(const Duration(milliseconds: 200), (timer) {
       ticks++;
-      final s = _ble.sightingFor(key);
-      if (s != null && s.lastSampleTime.isAfter(lastTime)) {
-        lastTime = s.lastSampleTime;
-        samples.add(s.rawRssi);
+
+      final device = _ble.deviceByKey(key);
+
+      if (device != null && device.lastSeen.isAfter(lastTime)) {
+        lastTime = device.lastSeen;
+        samples.add(device.rssi);
       }
 
       if (ticks % 5 == 0 && mounted) {
@@ -103,12 +104,14 @@ class _BleTestScreenState extends State<BleTestScreen> {
 
       if (ticks >= _captureSeconds * 5) {
         timer.cancel();
-        _finish(first, samples);
+
+        final latestDevice = _ble.deviceByKey(key) ?? first;
+        _finish(latestDevice, samples);
       }
     });
   }
 
-  void _finish(BeaconSighting tag, List<int> samples) {
+  void _finish(BleDevice tag, List<int> samples) {
     if (!mounted) return;
 
     if (samples.isEmpty) {
@@ -123,6 +126,13 @@ class _BleTestScreenState extends State<BleTestScreen> {
     final lo = samples.reduce((a, b) => a < b ? a : b);
     final hi = samples.reduce((a, b) => a > b ? a : b);
 
+    final estimate = estimateDistanceMeters(
+      avg,
+      txPowerAt1m: _ble.txPowerAt1m,
+    );
+
+    final level = classifyProximity(estimate);
+
     setState(() {
       _capturing = false;
       _rows.add(
@@ -132,10 +142,10 @@ class _BleTestScreenState extends State<BleTestScreen> {
           avg: avg,
           min: lo,
           max: hi,
-          level: Rssi.classify(avg),
-          estimate: Rssi.estimateDistanceMeters(avg),
+          level: level,
+          estimate: estimate,
           time: DateTime.now(),
-          tag: BarkTagProtocol.displayName(tag.tagId ?? '----'),
+          tag: tag.displayName,
         ),
       );
     });
@@ -146,6 +156,7 @@ class _BleTestScreenState extends State<BleTestScreen> {
       'time,tag,true_distance_m,samples,avg_rssi_dbm,min_rssi,max_rssi,'
       'class,estimated_distance_m\n',
     );
+
     for (final r in _rows) {
       b.writeln(
         '${r.time.toIso8601String()},${r.tag},${r.trueDistance},'
@@ -153,15 +164,29 @@ class _BleTestScreenState extends State<BleTestScreen> {
         '${r.level.label},${r.estimate.toStringAsFixed(1)}',
       );
     }
+
     return b.toString();
   }
 
   Future<void> _copyCsv() async {
     await Clipboard.setData(ClipboardData(text: _csv()));
+
     if (!mounted) return;
-    ScaffoldMessenger.of(
-      context,
-    ).showSnackBar(const SnackBar(content: Text('Test results copied (CSV).')));
+
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text('Test results copied (CSV).')),
+    );
+  }
+
+  Color _levelColor(ProximityLevel level) {
+    switch (level) {
+      case ProximityLevel.near:
+        return Colors.green;
+      case ProximityLevel.medium:
+        return Colors.orange;
+      case ProximityLevel.far:
+        return Colors.red;
+    }
   }
 
   @override
@@ -171,7 +196,10 @@ class _BleTestScreenState extends State<BleTestScreen> {
       appBar: AppBar(
         title: const Text(
           'Bluetooth Test Evidence',
-          style: TextStyle(color: AppColors.white, fontWeight: FontWeight.bold),
+          style: TextStyle(
+            color: AppColors.white,
+            fontWeight: FontWeight.bold,
+          ),
         ),
         backgroundColor: AppColors.primaryNavy,
         iconTheme: const IconThemeData(color: AppColors.white),
@@ -184,7 +212,9 @@ class _BleTestScreenState extends State<BleTestScreen> {
           IconButton(
             tooltip: 'Clear table',
             icon: const Icon(Icons.delete_outline),
-            onPressed: _rows.isEmpty ? null : () => setState(_rows.clear),
+            onPressed: _rows.isEmpty
+                ? null
+                : () => setState(_rows.clear),
           ),
         ],
       ),
@@ -192,6 +222,7 @@ class _BleTestScreenState extends State<BleTestScreen> {
         listenable: _ble,
         builder: (context, _) {
           final target = _target;
+
           return ListView(
             padding: const EdgeInsets.all(20),
             children: [
@@ -208,16 +239,16 @@ class _BleTestScreenState extends State<BleTestScreen> {
   }
 
   Widget _card({required Widget child}) => Container(
-    width: double.infinity,
-    padding: const EdgeInsets.all(16),
-    decoration: BoxDecoration(
-      color: AppColors.white,
-      borderRadius: BorderRadius.circular(15),
-    ),
-    child: child,
-  );
+        width: double.infinity,
+        padding: const EdgeInsets.all(16),
+        decoration: BoxDecoration(
+          color: AppColors.white,
+          borderRadius: BorderRadius.circular(15),
+        ),
+        child: child,
+      );
 
-  Widget _liveCard(BeaconSighting? target) {
+  Widget _liveCard(BleDevice? target) {
     if (target == null) {
       return _card(
         child: const Text(
@@ -227,24 +258,27 @@ class _BleTestScreenState extends State<BleTestScreen> {
         ),
       );
     }
+
+    final color = _levelColor(target.level);
+
     return _card(
       child: Row(
         children: [
-          Icon(Icons.bluetooth_connected, color: target.proximity.color),
+          Icon(Icons.bluetooth_connected, color: color),
           const SizedBox(width: 12),
           Expanded(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Text(
-                  target.title,
+                  target.displayName,
                   style: const TextStyle(
                     fontWeight: FontWeight.bold,
                     color: AppColors.primaryNavy,
                   ),
                 ),
                 Text(
-                  'raw ${target.rawRssi} dBm   smoothed '
+                  'raw ${target.rssi} dBm   smoothed '
                   '${target.smoothedRssi.toStringAsFixed(1)} dBm   '
                   '~${target.distanceMeters.toStringAsFixed(1)} m',
                   style: const TextStyle(
@@ -256,9 +290,9 @@ class _BleTestScreenState extends State<BleTestScreen> {
             ),
           ),
           Text(
-            target.proximity.label.toUpperCase(),
+            target.level.label.toUpperCase(),
             style: TextStyle(
-              color: target.proximity.color,
+              color: color,
               fontWeight: FontWeight.bold,
             ),
           ),
@@ -267,7 +301,7 @@ class _BleTestScreenState extends State<BleTestScreen> {
     );
   }
 
-  Widget _controlsCard(BeaconSighting? target) {
+  Widget _controlsCard(BleDevice? target) {
     return _card(
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -310,7 +344,9 @@ class _BleTestScreenState extends State<BleTestScreen> {
           ),
           if (_capturing) ...[
             const SizedBox(height: 10),
-            LinearProgressIndicator(value: _elapsed / _captureSeconds),
+            LinearProgressIndicator(
+              value: _elapsed / _captureSeconds,
+            ),
           ],
         ],
       ),
@@ -356,7 +392,7 @@ class _BleTestScreenState extends State<BleTestScreen> {
                     Text(
                       r.level.label,
                       style: TextStyle(
-                        color: r.level.color,
+                        color: _levelColor(r.level),
                         fontWeight: FontWeight.bold,
                       ),
                     ),
