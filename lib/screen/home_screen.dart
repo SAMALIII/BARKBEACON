@@ -1,3 +1,4 @@
+
 import 'package:flutter/material.dart';
 
 import '../app_colors.dart';
@@ -33,14 +34,18 @@ class _HomeScreenState extends State<HomeScreen> {
   @override
   void didUpdateWidget(covariant HomeScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (widget.active && !oldWidget.active) _loadStats();
+    if (widget.active && !oldWidget.active) {
+      _loadStats();
+    }
   }
 
   Future<void> _loadStats() async {
     try {
       final lost = await _petService.getLostPetLocations();
       final pets = await _petService.getPetProfiles();
+
       if (!mounted) return;
+
       setState(() {
         _lostCount = lost.length;
         _petCount = pets.length;
@@ -53,7 +58,8 @@ class _HomeScreenState extends State<HomeScreen> {
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
-    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final isDark =
+        Theme.of(context).brightness == Brightness.dark;
 
     return Scaffold(
       body: RefreshIndicator(
@@ -62,109 +68,134 @@ class _HomeScreenState extends State<HomeScreen> {
           padding: EdgeInsets.zero,
           physics: const AlwaysScrollableScrollPhysics(),
           children: [
-            GradientHeader(
+            // SOLID DEEP TEAL HEADER
+            Container(
+              decoration: const BoxDecoration(
+                color: Color(0xFF1A4C59),
+                borderRadius: BorderRadius.only(
+                  bottomLeft: Radius.circular(32),
+                  bottomRight: Radius.circular(32),
+                ),
+              ),
               child: SafeArea(
                 bottom: false,
-                child: Column(
-                  children: [
-                    Row(
-                      mainAxisAlignment: MainAxisAlignment.end,
-                      children: [
-                        IconButton(
-                          tooltip: isDark
-                              ? 'Switch to light mode'
-                              : 'Switch to dark mode',
-                          onPressed: () =>
-                              ThemeController.instance.toggle(context),
-                          icon: Icon(
-                            isDark
-                                ? Icons.light_mode_rounded
-                                : Icons.dark_mode_rounded,
-                            color: Colors.white,
-                          ),
-                        ),
-                      ],
-                    ),
-                    Container(
-                      width: 84,
-                      height: 84,
-                      decoration: BoxDecoration(
-                        color: Colors.white,
-                        borderRadius: BorderRadius.circular(26),
-                        boxShadow: [
-                          BoxShadow(
-                            color: Colors.black.withValues(alpha: 0.25),
-                            blurRadius: 18,
-                            offset: const Offset(0, 8),
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(
+                    20, 0, 20, 22,
+                  ),
+                  child: Column(
+                    children: [
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.end,
+                        children: [
+                          IconButton(
+                            tooltip: isDark
+                                ? 'Switch to light mode'
+                                : 'Switch to dark mode',
+                            onPressed: () =>
+                                ThemeController.instance.toggle(context),
+                            icon: Icon(
+                              isDark
+                                  ? Icons.light_mode_rounded
+                                  : Icons.dark_mode_rounded,
+                              color: Colors.white,
+                            ),
                           ),
                         ],
                       ),
-                      child: const Icon(
-                        Icons.pets,
-                        size: 46,
-                        color: AppColors.secondaryBlue,
-                      ),
-                    ),
-                    const SizedBox(height: 8),
-                    const Text(
-                      'BarkBeacon',
-                      style: TextStyle(
-                        fontSize: 32,
-                        fontWeight: FontWeight.w900,
-                        color: Colors.white,
-                        letterSpacing: 0.5,
-                      ),
-                    ),
-                    const SizedBox(height: 4),
-                    const Text(
-                      'Find Your Furry Friend',
-                      style: TextStyle(
-                        fontSize: 16,
-                        fontWeight: FontWeight.w600,
-                        color: Color(0xFFBFD4FF),
-                      ),
-                    ),
-                    const SizedBox(height: 10),
-                    const Text(
-                      'A community-powered network to find lost pets '
-                      'and keep them safe.',
-                      textAlign: TextAlign.center,
-                      style: TextStyle(
-                        fontSize: 13,
-                        color: Colors.white70,
-                        height: 1.4,
-                      ),
-                    ),
-                    const SizedBox(height: 18),
-                    Row(
-                      children: [
-                        Expanded(
-                          child: _StatTile(
-                            icon: Icons.warning_amber_rounded,
-                            value: _lostCount,
-                            label: 'Lost pets nearby',
-                          ),
+
+                      Container(
+                        width: 84,
+                        height: 84,
+                        decoration: BoxDecoration(
+                          color: Colors.white,
+                          borderRadius: BorderRadius.circular(26),
+                          boxShadow: [
+                            BoxShadow(
+                              color: Colors.black.withValues(alpha: 0.25),
+                              blurRadius: 18,
+                              offset: const Offset(0, 8),
+                            ),
+                          ],
                         ),
-                        const SizedBox(width: 12),
-                        Expanded(
-                          child: _StatTile(
-                            icon: Icons.favorite_rounded,
-                            value: _petCount,
-                            label: 'Registered pets',
-                          ),
+                        child: const Icon(
+                          Icons.pets,
+                          size: 46,
+                          color: AppColors.secondaryBlue,
                         ),
-                      ],
-                    ),
-                  ],
+                      ),
+
+                      const SizedBox(height: 8),
+
+                      const Text(
+                        'BarkBeacon',
+                        style: TextStyle(
+                          fontSize: 32,
+                          fontWeight: FontWeight.w900,
+                          color: Colors.white,
+                          letterSpacing: 0.5,
+                        ),
+                      ),
+
+                      const SizedBox(height: 4),
+
+                      const Text(
+                        'Find Your Furry Friend',
+                        style: TextStyle(
+                          fontSize: 16,
+                          fontWeight: FontWeight.w600,
+                          color: Color(0xFFBFD4FF),
+                        ),
+                      ),
+
+                      const SizedBox(height: 10),
+
+                      const Text(
+                        'A community-powered network to find lost pets '
+                        'and keep them safe.',
+                        textAlign: TextAlign.center,
+                        style: TextStyle(
+                          fontSize: 13,
+                          color: Colors.white70,
+                          height: 1.4,
+                        ),
+                      ),
+
+                      const SizedBox(height: 18),
+
+                      Row(
+                        children: [
+                          Expanded(
+                            child: _StatTile(
+                              icon: Icons.warning_amber_rounded,
+                              value: _lostCount,
+                              label: 'Lost pets nearby',
+                            ),
+                          ),
+                          const SizedBox(width: 12),
+                          Expanded(
+                            child: _StatTile(
+                              icon: Icons.favorite_rounded,
+                              value: _petCount,
+                              label: 'Registered pets',
+                            ),
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
                 ),
               ),
             ),
+
+            // HOME SCREEN FEATURES
             Padding(
               padding: const EdgeInsets.fromLTRB(20, 22, 20, 8),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   const SectionHeader('Explore BarkBeacon'),
+
                   GridView.count(
                     crossAxisCount: 2,
                     shrinkWrap: true,
@@ -181,38 +212,48 @@ class _HomeScreenState extends State<HomeScreen> {
                         onTap: () => Navigator.push(
                           context,
                           MaterialPageRoute(
-                            builder: (_) => const ReportLostScreen(),
+                            builder: (_) =>
+                                const ReportLostScreen(),
                           ),
                         ),
                       ),
+
                       _FeatureTile(
                         icon: Icons.location_on_rounded,
                         title: 'Find a Pet',
                         subtitle: 'Lost pets on the map',
                         color: scheme.primary,
-                        onTap: () => AppNav.instance.goTo(AppTab.map),
+                        onTap: () =>
+                            AppNav.instance.goTo(AppTab.map),
                       ),
+
                       _FeatureTile(
                         icon: Icons.bluetooth_searching,
                         title: 'Bluetooth Scanner',
                         subtitle: 'Detect nearby pet tags',
                         color: const Color(0xFF0EA5E9),
-                        onTap: () => AppNav.instance.goTo(AppTab.scanner),
+                        onTap: () =>
+                            AppNav.instance.goTo(AppTab.scanner),
                       ),
+
                       _FeatureTile(
                         icon: Icons.radar,
                         title: 'Pet Radar',
                         subtitle: 'Follow the compass to your pet',
                         color: BarkPalette.of(context).success,
-                        onTap: () => AppNav.instance.openRadar(),
+                        onTap: () =>
+                            AppNav.instance.openRadar(),
                       ),
+
                       _FeatureTile(
                         icon: Icons.pets,
                         title: 'My Pet Profile',
                         subtitle: 'Photo, owner and tag details',
                         color: const Color(0xFF8B5CF6),
-                        onTap: () => AppNav.instance.goTo(AppTab.profile),
+                        onTap: () =>
+                            AppNav.instance.goTo(AppTab.profile),
                       ),
+
                       _FeatureTile(
                         icon: Icons.sensors,
                         title: 'Use as Pet Tag',
@@ -221,14 +262,18 @@ class _HomeScreenState extends State<HomeScreen> {
                         onTap: () => Navigator.push(
                           context,
                           MaterialPageRoute(
-                            builder: (_) => const TagModeScreen(),
+                            builder: (_) =>
+                                const TagModeScreen(),
                           ),
                         ),
                       ),
                     ],
                   ),
+
                   const SizedBox(height: 22),
+
                   const SectionHeader('How it works'),
+
                   const AppCard(
                     child: Column(
                       children: [
@@ -255,7 +300,9 @@ class _HomeScreenState extends State<HomeScreen> {
                       ],
                     ),
                   ),
+
                   const SizedBox(height: 22),
+
                   Center(
                     child: Text(
                       'Together, we bring pets home.',
@@ -266,6 +313,7 @@ class _HomeScreenState extends State<HomeScreen> {
                       ),
                     ),
                   ),
+
                   const SizedBox(height: 16),
                 ],
               ),
@@ -277,6 +325,7 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 }
 
+// STATISTICS TILE
 class _StatTile extends StatelessWidget {
   const _StatTile({
     required this.icon,
@@ -291,11 +340,16 @@ class _StatTile extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+      padding: const EdgeInsets.symmetric(
+        horizontal: 14,
+        vertical: 12,
+      ),
       decoration: BoxDecoration(
         color: Colors.white.withValues(alpha: 0.14),
         borderRadius: BorderRadius.circular(18),
-        border: Border.all(color: Colors.white.withValues(alpha: 0.2)),
+        border: Border.all(
+          color: Colors.white.withValues(alpha: 0.2),
+        ),
       ),
       child: Row(
         children: [
@@ -317,7 +371,10 @@ class _StatTile extends StatelessWidget {
                   label,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(color: Colors.white70, fontSize: 11),
+                  style: const TextStyle(
+                    color: Colors.white70,
+                    fontSize: 11,
+                  ),
                 ),
               ],
             ),
@@ -328,6 +385,7 @@ class _StatTile extends StatelessWidget {
   }
 }
 
+// FEATURE TILE
 class _FeatureTile extends StatelessWidget {
   const _FeatureTile({
     required this.icon,
@@ -358,14 +416,21 @@ class _FeatureTile extends StatelessWidget {
               color: color.withValues(alpha: 0.15),
               borderRadius: BorderRadius.circular(14),
             ),
-            child: Icon(icon, color: color, size: 26),
+            child: Icon(
+              icon,
+              color: color,
+              size: 26,
+            ),
           ),
           const SizedBox(height: 14),
           Text(
             title,
             maxLines: 2,
             overflow: TextOverflow.ellipsis,
-            style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 14.5),
+            style: const TextStyle(
+              fontWeight: FontWeight.w800,
+              fontSize: 14.5,
+            ),
           ),
           const SizedBox(height: 3),
           Text(
@@ -374,7 +439,9 @@ class _FeatureTile extends StatelessWidget {
             overflow: TextOverflow.ellipsis,
             style: TextStyle(
               fontSize: 11.5,
-              color: Theme.of(context).colorScheme.onSurfaceVariant,
+              color: Theme.of(context)
+                  .colorScheme
+                  .onSurfaceVariant,
             ),
           ),
         ],
@@ -383,6 +450,7 @@ class _FeatureTile extends StatelessWidget {
   }
 }
 
+// HOW IT WORKS STEP
 class _Step extends StatelessWidget {
   const _Step({
     required this.number,
@@ -397,6 +465,7 @@ class _Step extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
+
     return Row(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -417,7 +486,12 @@ class _Step extends StatelessWidget {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Text(title, style: const TextStyle(fontWeight: FontWeight.w800)),
+              Text(
+                title,
+                style: const TextStyle(
+                  fontWeight: FontWeight.w800,
+                ),
+              ),
               const SizedBox(height: 2),
               Text(
                 text,
